@@ -1,6 +1,6 @@
 # Grimoire Route Checker
 
-A small, dependency-free web app that validates a **Cookie Clicker Grimoire route** against a game seed and starting cast count.
+A small, dependency-free web app that validates a **Cookie Clicker Grimoire route** against a game seed and starting cast count. AI-generated.
 
 Given a start state (seed, all-time cast count, tower level, metamax, starting onscreen cookies, DI/other active buffs, expected useful buffs) and an ordered sequence of actions (casts, GFD resolves/skips, sugar-lump magic refills, cookie clicks, tower-count changes, season/aura changes), it simulates the route frame by frame and answers:
 
