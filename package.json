@@ -1,0 +1,22 @@
+{
+  "name": "grimoire-route-checker",
+  "private": true,
+  "version": "1.1.0",
+  "description": "Cookie Clicker Grimoire route checker - validate a Grimoire route against a game seed and starting cast count.",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "npm run build && node scripts/serve.mjs",
+    "serve": "node scripts/serve.mjs",
+    "test": "npm run build && node --test tests/core.test.mjs",
+    "test:e2e": "npm run build && node tests/e2e.mjs",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "start": "node scripts/serve.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.4"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
