@@ -5,15 +5,18 @@
  * built from the Cookie Clicker v2.058 source in `cookieclicker-src/`, the
  * FtHoF Planner v6.1 guide, and the user's decisions on route semantics:
  *
- *   - Actions happen instantly at the current 30-fps logic frame, except:
+ *   - Most actions happen instantly at the current 30-fps logic frame, except:
+ *       * A spell-casting action consumes one frame unless its 0-frames
+ *         checkbox is on.
+ *       * "Wait" advances an explicit number of frames.
  *       * "Change tower count" sets the count and waits to the next 5-frame
  *         max-magic update (0-4 frames; immediate if the current frame is a
  *         multiple of 5).
  *       * "GFD resolve" waits to the oldest pending GFD's due frame
- *         (cast frame + 30) and resolves it. Pending GFDs resolve
- *         automatically at cast+30 whenever time advances to/past that frame.
- *   - No arbitrary waiting; sugar-lump refills are explicit instant actions
- *     (+100 magic capped at max, at most two actual refills per route).
+ *         (cast frame + 30) and resolves strictly that GFD. Other pending
+ *         GFDs resolve automatically at cast+30 whenever time advances.
+ *   - Sugar-lump refills are explicit instant actions (+100 magic capped at
+ *     max, at most two actual refills per route).
  *   - Magic regenerates every elapsed frame with the game formula.
  *   - RA/SE/ST free-skip behaviour, GFD refunds, and GFD/SI/RB/valentines RNG
  *     are modeled per source; see ASSUMPTIONS.
@@ -42,6 +45,7 @@ import {
   outcomeUsefulKind,
 } from './constants.js';
 import {
+  autoTowerCountForMagic,
   computeMagicM,
   doesBackfire,
   drawFtHoFOutcome,
@@ -62,6 +66,7 @@ import {
   spellName,
   startingCookieLabel,
   totalUseful,
+  usefulCountsMatch,
 } from './labels.js';
 import { seededRandomForCast } from './rng.js';
 import {
@@ -91,11 +96,11 @@ export const MODEL_VERSION = 'Cookie Clicker v2.058';
 
 export const ASSUMPTIONS: readonly string[] = [
   'Game version is Cookie Clicker v2.058 (the code in cookieclicker-src/), at 30 logic frames per second.',
-  'Actions are event-driven: casts, clicks, GFD skip, sugar-lump refills and season/aura changes are instant at the current frame. Only tower-count changes (wait to the next 5-frame max-magic update strictly after the current frame: 5 frames at a tick, 1–4 at a non-tick) and GFD resolves (wait to cast frame + 30) advance time. No arbitrary waiting; sugar-lump refills are explicit instant actions governed by the refill assumption below.',
+  'Actions are event-driven. Clicks, GFD skip, sugar-lump refills and season/aura changes are instant at the current frame. A spell-casting action takes one frame unless its "0-frames" checkbox is on (then it is instant). "Wait" advances an explicit number of frames. Tower-count changes wait to the next 5-frame max-magic update strictly after the current frame (5 frames at a tick, 1–4 at a non-tick). GFD resolves wait to cast frame + 30.',
   'Tower count changes take effect on the tower count immediately; max magic is recomputed only on frames where T % 5 === 0. Magic clamps to the new max at that update. The route starts at frame 0, where the initial max magic has already been computed, so a tower change at a tick (frame 0, 5, 10, ...) waits 5 frames to the next tick; at a non-tick frame it waits 1–4 frames. A tower change to the current count is a no-op and consumes no time.',
   'Each elapsed frame runs the game magic logic: at T % 5 === 0 recompute max magic and clamp; then refill by max(0.002, sqrt(magic / max(magicM, 100))) * 0.002, capped at max magic.',
   'Deterministic spell RNG is seedrandom(seed + "/" + spellsCastTotal), using an exact port of the game\'s embedded seedrandom. The starting cast count is the all-time spellsCastTotal, which is what seeds the RNG.',
-  'A GFD cast schedules its chosen spell at cast frame + 30. Pending GFDs resolve automatically at their due frame whenever time advances to/past it, in cast order. A "GFD resolve" action waits to the oldest pending GFD\'s due frame; all GFDs due at that same frame resolve then. "GFD skip" clears still-pending (not yet due) resolves; the GFD cast count and magic cost already paid are kept.',
+  'A GFD cast schedules its chosen spell at cast frame + 30. Pending GFDs resolve automatically at their due frame whenever time advances to/past it, in cast order. A "GFD resolve" action waits to the oldest pending GFD\'s due frame and resolves strictly that one GFD; any other GFDs due in that same frame remain pending. "GFD skip" clears still-pending (not yet due) resolves; the GFD cast count and magic cost already paid are kept.',
   'GFD chooses its spell at cast time from the affordable pool [CBG, FtHoF, ST, SE, HC, SCP, RA, DI] using the first RNG draw of its row; the chosen spell and its half-cost are locked at cast. The inner spell resolves at resolve time using the resolve-time cast count, onscreen count, DI state, aura, season and Dragonflight buff; inner casts are passthrough (no extra cast-count increment).',
   'A chosen GFD spell that cannot be cast (insufficient magic at resolve) or returns -1 refunds the GFD self-cost (unclamped until the next logic frame). Direct casts with insufficient magic are route failures.',
   'GFD\'s chosen inner spell uses the normal fail chance but with a backfire floor of 50% (`Math.max(failChance, 0.5)`); high onscreen counts or Magic inept can push an FtHoF inner spell above 50%. For FtHoF only, every counted onscreen golden/wrath cookie adds +15% backfire chance. GFD itself cannot backfire.',
@@ -103,17 +108,18 @@ export const ASSUMPTIONS: readonly string[] = [
   'Grandmapocalypse is assumed OFF: Resurrect Abomination cannot spawn or pop a wrinkler, so direct RA always returns -1 (free no-op: no magic, no cast count) and GFD-selected RA always refunds the GFD cost.',
   'Spontaneous Edifice success is treated as the free skip achievable by temporarily owning 400+ of every building (and buying towers back before max magic updates). Direct SE success returns -1 (no magic, no cast count); GFD-selected SE success refunds the GFD cost. SE backfire resolves normally (costs magic, increments cast count, destroys a building).',
   'Stretch Time returns -1 (free no-op / GFD refund) iff no buffs are active at cast/resolve time; otherwise it resolves normally (costs magic, increments cast count; durations are not tracked).',
-  'GFD resolutions happen after the due frame\'s magic logic (including any 5-frame max-magic update and clamp) and before any actions at that frame. All reachable frames are multiples of 5, so every GFD due frame coincides with a 5-frame tick; a GFD due at the same frame as a tower-count update resolves after that clamp/refill. A GFD refund\'s temporary magic overflow lasts until the next logic frame.',
+  'GFD resolutions happen after the due frame\'s magic logic (including any max-magic update/clamp on that frame) and before any actions at that frame. A GFD due at the same frame as a tower-count update resolves after that clamp/refill. A GFD refund\'s temporary magic overflow lasts until the next logic frame.',
   'Sugar-lump magic refills: a refill action adds +100 magic, capped at the current max magic (the game does M.magic += 100; M.magic = Math.min(M.magic, M.magicM)). It is an instant click and consumes no frames. At most two refills that actually apply are allowed per route (normal + caramelized lump; infinite lump supply assumed). As in the game\'s refill button (`if (M.magic < M.magicM)`), a refill while magic is at or above max does nothing, does not consume a refill, and is logged as a skipped refill; a third actual refill is a route failure.',
   'Active buffs never expire for the purposes of the checker. Active buffs are: starting DI buff, the starting "other active buffs" flag, starting Dragonflight, and any buff gained from clicking a cookie or from a spell result (e.g. CBG backfire -> Clot; Haggler/Pixies -> their buffs, removing the opposite buff; DI -> Magic adept/inept). DI success removes Magic inept; DI backfire removes Magic adept; Haggler/Pixies successes remove their opposite buffs and failures do the reverse.',
-  'Only CF, BS and EF are useful buffs. They count only when the buff is actually granted by clicking a golden/wrath cookie; spawning a cookie without clicking it does not count. Duplicates count. Starting DI/other/Dragonflight buffs are not useful buffs.',
+  'Only CF, BS and EF are useful buffs. They count only when the buff is actually granted by clicking a golden/wrath cookie; spawning a cookie without clicking it does not count. CF and EF do not stack with themselves, so they are treated as present/absent (YES/NO); BS stacks and is counted. Starting DI/other/Dragonflight buffs are not useful buffs.',
+  'Click actions default to any golden/wrath cookie, oldest first. The "Spawned in-route?" checkbox restricts matching to cookies spawned by FtHoF or GFD during the route, excluding starting onscreen cookies.',
   'Starting onscreen cookies are user-specified as golden/wrath with outcome CF, BS, EF or Other. They count toward FtHoF\'s onscreen backfire penalty, are consumed on click, and "Other" grants no useful buff and no relevant active buff. Cookie types restrict outcomes: golden -> CF/BS/Other (golden cookies cannot give Elder Frenzy); wrath -> CF/EF/BS/Other (wrath cookies can give Click Frenzy, and a starting wrath BS is treated as the useful BS buff rather than the 30% Building Burden).',
   'Spawned FtHoF/GFD-FtHoF cookies keep their exact game outcome (including Frenzy, Lucky, Cookie Storm, Clot, Ruin, Cursed Finger, Blab, Free Sugar Lump, Cookie Storm Drop). Clicking a spawned non-useful buff outcome marks that buff active for ST purposes. Cookie Storm drops spawned by the Cookie Storm buff are not modeled.',
   'Seasons: only no season/Christmas and Valentine\'s Day. Valentine\'s adds exactly one RNG draw (the golden-cookie texture) before x/y positioning and outcome checks. Season at cast (direct FtHoF) or resolve (GFD inner FtHoF) matters.',
   'Auras: two slots, only none / Supreme Intellect / Reality Bending, no duplicate non-none aura. A fully trained dragon is assumed, so Reality Bending contributes 0.1x of Supreme Intellect. SI only: cost x0.90, fail x1.10; SI+RB: cost x0.89, fail x1.11; RB only: cost x0.99, fail x1.01. Aura/season changes are free and instant.',
-  'Tower counts may be any whole number from 0 to metamax; at 0 towers the game magic formula still uses max(towers, 1) = 1, as in the source. No natural golden-cookie spawns and no golden-cookie expiry are modeled; cookies stay onscreen until clicked or the route ends. Aura switching costs, building sacrifices, cookies/CpS, lumps, and other game systems are ignored.',
+  'Tower counts may be any whole number from 0 to metamax; at 0 towers the game magic formula still uses max(towers, 1) = 1, as in the source. The change-towers action\'s "auto" mode ignores its stored tower count and sets the lowest tower count (≥ 1, ≤ metamax) whose max magic is at least the magic present at that action. No natural golden-cookie spawns and no golden-cookie expiry are modeled; cookies stay onscreen until clicked or the route ends. Aura switching costs, building sacrifices, cookies/CpS, lumps, and other game systems are ignored.',
   'A direct GFD cast with no eligible spells (after paying its cost, no spell is affordable at half price) is a route failure. An empty GFD resolve action (no unresolved GFD) is a route failure. GFD skip with nothing pending is a harmless no-op. Pending GFDs left at route end are allowed and shown but are not resolved.',
-  'A performable route whose actual CF/BS/EF counts differ from the expected counts is FAILING. All detected problems are listed with their action index.',
+  'A performable route whose actual useful buffs differ from the expectation (CF/EF present or absent, BS count) is FAILING. All detected problems are listed with their action index.',
 ];
 
 // ---------------------------------------------------------------------------
@@ -396,6 +402,10 @@ function pushEvent(
     tone: opts.tone,
     actionIndex: opts.actionIndex,
     actionLabel: opts.actionLabel,
+    magic: state.magic,
+    magicM: state.magicM,
+    onscreenCount: state.onscreen.length,
+    pendingCount: state.pending.length,
   };
   state.events.push(event);
   return event;
@@ -825,12 +835,11 @@ function resolveGfd(
   triggerActionIndex?: number,
   triggerActionLabel?: string,
 ): void {
-  state.lastAutoResolved = { seq: pending.seq, spell: pending.spell, frame: state.frame };
   pushEvent(
     state,
     'gfd-resolve',
     `GFD resolve: ${spellName(pending.spell)} (GFD #${pending.seq}, due frame ${pending.dueFrame})`,
-    `Cast by ${pending.castActionIndex !== undefined ? `action ${pending.castActionIndex}` : 'an earlier action'} at frame ${pending.castFrame}; ` +
+    `Cast by ${pending.castActionIndex !== undefined ? `row ${pending.castActionIndex}` : 'an earlier row'} at frame ${pending.castFrame}; ` +
       `locked inner cost ${formatMagic(pending.cost)}; GFD self-cost ${formatMagic(pending.selfCost)}.`,
     {
       actionIndex: triggerActionIndex,
@@ -882,6 +891,7 @@ function resolveDueGfds(
 ): void {
   while (state.pending.length > 0 && state.pending[0]!.dueFrame <= frame) {
     const pending = state.pending.shift()!;
+    state.lastAutoResolved = { seq: pending.seq, spell: pending.spell, frame: state.frame };
     resolveGfd(state, pending, triggerActionIndex, triggerActionLabel);
   }
 }
@@ -895,11 +905,17 @@ function advanceTo(
   targetFrame: number,
   triggerActionIndex?: number,
   triggerActionLabel?: string,
+  opts: { suppressGfdResolveAtTarget?: boolean } = {},
 ): void {
   if (targetFrame <= state.frame) return;
   while (state.frame < targetFrame) {
     state.frame += 1;
-    tickFrame(state, triggerActionIndex, triggerActionLabel);
+    tickFrame(
+      state,
+      triggerActionIndex,
+      triggerActionLabel,
+      Boolean(opts.suppressGfdResolveAtTarget) && state.frame === targetFrame,
+    );
   }
 }
 
@@ -907,6 +923,7 @@ function tickFrame(
   state: SimState,
   triggerActionIndex?: number,
   triggerActionLabel?: string,
+  suppressGfdResolve = false,
 ): void {
   const frame = state.frame;
 
@@ -938,7 +955,9 @@ function tickFrame(
 
   // GFD setTimeout callbacks are assumed to fire at cast frame + 30, after
   // that frame's magic logic.
-  resolveDueGfds(state, frame, triggerActionIndex, triggerActionLabel);
+  if (!suppressGfdResolve) {
+    resolveDueGfds(state, frame, triggerActionIndex, triggerActionLabel);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -948,9 +967,25 @@ function tickFrame(
 function handleChangeTowers(
   state: SimState,
   amount: number,
+  auto: boolean,
   actionIndex: number,
   label: string,
 ): void {
+  if (auto) {
+    // The auto action ignores its stored amount and picks the lowest tower
+    // count whose max magic can hold the magic present at this point.
+    amount = autoTowerCountForMagic(state.magic, state.towerLevel, state.metamax);
+    if (isInteger(amount) && amount !== state.towerCount) {
+      pushEvent(
+        state,
+        'tower',
+        `Auto tower count → ${amount}`,
+        `Lowest tower count whose max magic is at least the current magic ${formatMagic(state.magic)} ` +
+          `(tower level ${state.towerLevel}, metamax ${state.metamax}).`,
+        { actionIndex, actionLabel: label },
+      );
+    }
+  }
   if (!isInteger(amount) || amount < 0) {
     addActionProblem(
       state,
@@ -1027,18 +1062,22 @@ function handleClickOnscreen(
     'cursed finger',
   ];
   const validOrders = ['oldest', 'newest'];
+  const cookieType = action.cookieType ?? 'any';
+  const order = action.order ?? 'oldest';
+  const spawnedOnly = Boolean(action.spawnedOnly);
   if (
-    !validTypes.includes(action.cookieType) ||
+    !validTypes.includes(cookieType) ||
     !validFilters.includes(action.outcomeFilter) ||
-    !validOrders.includes(action.order)
+    !validOrders.includes(order)
   ) {
     addActionProblem(state, 'Invalid click-on-screen parameters.');
     return;
   }
 
   const matches = state.onscreen.filter((cookie) => {
-    if (action.cookieType === 'golden' && cookie.type !== 'golden') return false;
-    if (action.cookieType === 'wrath' && cookie.type !== 'wrath') return false;
+    if (spawnedOnly && cookie.source === 'starting') return false;
+    if (cookieType === 'golden' && cookie.type !== 'golden') return false;
+    if (cookieType === 'wrath' && cookie.type !== 'wrath') return false;
     switch (action.outcomeFilter) {
       case 'any':
         return true;
@@ -1050,9 +1089,10 @@ function handleClickOnscreen(
   });
 
   const filterText = clickFilterLabel(
-    action.cookieType,
+    cookieType,
     action.outcomeFilter,
-    action.order,
+    order,
+    spawnedOnly,
   );
   if (matches.length === 0) {
     const onscreenText =
@@ -1066,7 +1106,7 @@ function handleClickOnscreen(
     return;
   }
 
-  const target = action.order === 'oldest' ? matches[0]! : matches[matches.length - 1]!;
+  const target = order === 'oldest' ? matches[0]! : matches[matches.length - 1]!;
   const onscreenBefore = state.onscreen.length;
   state.onscreen = state.onscreen.filter((c) => c.seq !== target.seq);
 
@@ -1130,27 +1170,54 @@ function handleGfdResolve(
   }
 
   const oldest = state.pending[0]!;
-  if (oldest.dueFrame <= state.frame) {
-    // Defensive: should normally have been auto-resolved as time reached the
-    // due frame. Resolving now still honours the due frame (it is already due).
-    resolveDueGfds(state, state.frame, actionIndex, label);
-    return;
+  if (oldest.dueFrame > state.frame) {
+    pushEvent(
+      state,
+      'gfd-resolve',
+      `Wait for GFD resolve: GFD #${oldest.seq} (${spellName(oldest.spell)}) due at frame ${oldest.dueFrame}`,
+      `Current frame ${state.frame}; waiting ${oldest.dueFrame - state.frame} frame(s) for the oldest unresolved GFD.`,
+      { actionIndex, actionLabel: label },
+    );
+    // Suppress the automatic resolve at the target frame so this action can
+    // resolve strictly the oldest GFD, leaving any other GFDs due in that same
+    // frame pending.
+    advanceTo(state, oldest.dueFrame, actionIndex, label, {
+      suppressGfdResolveAtTarget: true,
+    });
   }
 
-  pushEvent(
-    state,
-    'gfd-resolve',
-    `Wait for GFD resolve: GFD #${oldest.seq} (${spellName(oldest.spell)}) due at frame ${oldest.dueFrame}`,
-    `Current frame ${state.frame}; waiting ${oldest.dueFrame - state.frame} frame(s) for the oldest unresolved GFD.`,
-    { actionIndex, actionLabel: label },
-  );
-  advanceTo(state, oldest.dueFrame, actionIndex, label);
-
-  if (state.pending.some((p) => p.seq === oldest.seq)) {
-    // Should be impossible: advanceTo resolves anything due at target.
+  const target = state.pending.find((p) => p.seq === oldest.seq);
+  if (!target) {
     addActionProblem(
       state,
       `GFD resolve failed to resolve GFD #${oldest.seq} due at frame ${oldest.dueFrame}.`,
+    );
+    return;
+  }
+  if (target.dueFrame > state.frame) {
+    addActionProblem(
+      state,
+      `GFD resolve failed: GFD #${oldest.seq} is not due until frame ${target.dueFrame}.`,
+    );
+    return;
+  }
+
+  const stillDue = state.pending.filter(
+    (p) => p.seq !== target.seq && p.dueFrame <= state.frame,
+  ).length;
+  // Resolve strictly the one oldest GFD; other GFDs due in the same frame stay
+  // pending (the game would fire all due timers, but the route checker's
+  // explicit resolve action is defined to pick only the oldest).
+  state.pending = state.pending.filter((p) => p.seq !== target.seq);
+  state.lastAutoResolved = null;
+  resolveGfd(state, target, actionIndex, label);
+  if (stillDue > 0) {
+    pushEvent(
+      state,
+      'gfd-resolve',
+      `${stillDue} other GFD resolve${stillDue === 1 ? '' : 's'} due in this frame left pending`,
+      'The GFD resolve action resolves only the oldest GFD. Other GFDs whose due frame is also this frame stay pending for a later frame advance or GFD resolve action.',
+      { actionIndex, actionLabel: label, tone: 'neutral' },
     );
   }
 }
@@ -1257,6 +1324,39 @@ function handleRefillMagic(state: SimState, actionIndex: number, label: string):
   );
 }
 
+function handleWait(
+  state: SimState,
+  frames: number,
+  actionIndex: number,
+  label: string,
+): void {
+  if (!isInteger(frames) || frames < 0) {
+    addActionProblem(
+      state,
+      Number.isNaN(frames)
+        ? 'Wait frame count is required (a whole number ≥ 0).'
+        : `Wait frame count must be a whole number ≥ 0 (got ${String(frames)}).`,
+    );
+    return;
+  }
+  if (frames === 0) {
+    pushEvent(state, 'wait', 'Wait 0 frames', 'No time passes.', {
+      actionIndex,
+      actionLabel: label,
+    });
+    return;
+  }
+  const target = state.frame + frames;
+  pushEvent(
+    state,
+    'wait',
+    `Wait ${frames} frame${frames === 1 ? '' : 's'} (frame ${state.frame} → ${target})`,
+    'Time advances; magic regenerates every frame and any GFDs that come due resolve automatically.',
+    { actionIndex, actionLabel: label },
+  );
+  advanceTo(state, target, actionIndex, label);
+}
+
 // ---------------------------------------------------------------------------
 // Action dispatch
 // ---------------------------------------------------------------------------
@@ -1285,6 +1385,9 @@ function executeAction(state: SimState, rawAction: RouteAction | unknown, action
     castCount: state.spellsCastTotal,
     onscreen: state.onscreen.length,
     pending: state.pending.length,
+    auras: state.auras,
+    season: state.season,
+    activeBuffs: [...state.activeBuffs],
   };
   const eventsStart = state.events.length;
   const problemsStart = state.problems.length;
@@ -1292,13 +1395,13 @@ function executeAction(state: SimState, rawAction: RouteAction | unknown, action
   state.currentActionIndex = actionIndex;
   state.currentActionLabel = label;
 
-  // Invariant: anything already due at the current frame resolves before the
-  // action. (Normally time advancement has already done this.)
-  resolveDueGfds(state, state.frame, actionIndex, label);
-
   switch (action.type) {
     case 'cast':
       performCastAction(state, actionIndex, label, action.spell);
+      // Casting a spell takes one frame unless the action's 0-frames box is on.
+      if (!action.zeroFrames) {
+        advanceTo(state, state.frame + 1, actionIndex, label);
+      }
       break;
     case 'gfd-resolve':
       handleGfdResolve(state, actionIndex, label);
@@ -1313,13 +1416,16 @@ function executeAction(state: SimState, rawAction: RouteAction | unknown, action
       handleClickOnscreen(state, action, actionIndex, label);
       break;
     case 'change-towers':
-      handleChangeTowers(state, action.amount, actionIndex, label);
+      handleChangeTowers(state, action.amount, Boolean(action.auto), actionIndex, label);
       break;
     case 'change-season':
       handleChangeSeason(state, action.season, actionIndex, label);
       break;
     case 'change-auras':
       handleChangeAuras(state, action.auras, actionIndex, label);
+      break;
+    case 'wait':
+      handleWait(state, action.frames, actionIndex, label);
       break;
     default: {
       const neverAction: never = action;
@@ -1345,6 +1451,12 @@ function executeAction(state: SimState, rawAction: RouteAction | unknown, action
     magicMAfter: state.magicM,
     towersBefore: before.towers,
     towersAfter: state.towerCount,
+    aurasBefore: before.auras,
+    aurasAfter: state.auras,
+    seasonBefore: before.season,
+    seasonAfter: state.season,
+    activeBuffsBefore: before.activeBuffs,
+    activeBuffsAfter: [...state.activeBuffs],
     castCountBefore: before.castCount,
     castCountAfter: state.spellsCastTotal,
     onscreenBefore: before.onscreen,
@@ -1471,7 +1583,7 @@ function buildInitialState(normalized: NormalizedStart): SimState {
       `metamax ${normalized.metamax}, initial towers ${normalized.initialTowerCount}, magic ${formatMagic(normalized.initialMagic)}/${normalized.initialMagicM}, ` +
       `season none, auras none, DI ${normalized.diBuff}, other active buffs ${normalized.otherActiveBuffs ? 'yes' : 'no'}, ` +
       `Dragonflight ${normalized.dragonflightActive ? 'active' : 'inactive'}, onscreen cookies: ${cookieSummary}. ` +
-      `Expected useful buffs: CF ${normalized.expected.cf}, BS ${normalized.expected.bs}, EF ${normalized.expected.ef}.`,
+      `Expected useful buffs: ${formatUsefulCounts(normalized.expected)}.`,
   );
 
   return state;
@@ -1483,21 +1595,20 @@ function finalizeResult(state: SimState, normalized: NormalizedStart): RouteResu
   const expectedTotal = totalUseful(expected);
   const actualTotal = totalUseful(actual);
 
-  const mismatch =
-    expected.cf !== actual.cf || expected.bs !== actual.bs || expected.ef !== actual.ef;
+  const mismatch = !usefulCountsMatch(expected, actual);
 
   if (mismatch) {
     addResultProblem(
       state,
-      `Useful buffs do not match expectation. Expected: CF ${expected.cf}, BS ${expected.bs}, EF ${expected.ef} (${expectedTotal} total). ` +
-        `Actually gained: CF ${actual.cf}, BS ${actual.bs}, EF ${actual.ef} (${actualTotal} total).`,
+      `Useful buffs do not match expectation. Expected: ${formatUsefulCounts(expected)} (${expectedTotal} total). ` +
+        `Actually gained: ${formatUsefulCounts(actual)} (${actualTotal} total).`,
     );
   } else {
     pushEvent(
       state,
       'result',
       `Useful buffs match expectation (${formatUsefulCounts(actual)}; ${actualTotal} total)`,
-      `Expected CF ${expected.cf}, BS ${expected.bs}, EF ${expected.ef}.`,
+      `Expected ${formatUsefulCounts(expected)}.`,
       { tone: 'good' },
     );
   }

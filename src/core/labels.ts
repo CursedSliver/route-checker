@@ -1,9 +1,11 @@
 import {
   AURA_OPTIONS,
   OUTCOME_LABELS,
+  OUTCOME_SHORT,
   SEASON_OPTIONS,
   SPELLS,
   STARTING_COOKIE_LABELS,
+  formatMagic,
   type AuraConfig,
   type CookieOutcome,
   type CookieType,
@@ -43,6 +45,16 @@ export function outcomeLabel(outcome: CookieOutcome): string {
   return OUTCOME_LABELS[outcome];
 }
 
+/** Compact outcome shorthand (F, L, CF, BS, EF, CS, CSD, SWEET, CUF, ...). */
+export function outcomeShort(outcome: CookieOutcome): string {
+  return OUTCOME_SHORT[outcome] ?? String(outcome);
+}
+
+/** Standard state form: "<magic> / <max magic>". */
+export function formatStandardForm(magic: number, magicM: number): string {
+  return `${formatMagic(magic)} / ${formatMagic(magicM)}`;
+}
+
 export function startingOutcomeLabel(outcome: StartingOutcome): string {
   return STARTING_COOKIE_LABELS[outcome];
 }
@@ -69,6 +81,7 @@ export function clickFilterLabel(
   cookieType: 'any' | CookieType,
   outcomeFilter: ClickOutcomeFilter,
   order: ClickOrder,
+  spawnedOnly = false,
 ): string {
   const orderWord = order === 'oldest' ? 'oldest' : 'newest';
   const typeWord =
@@ -85,7 +98,8 @@ export function clickFilterLabel(
       : outcomeFilter === 'other'
         ? 'with a non-useful outcome'
         : `with ${OUTCOME_LABELS[outcomeFilter] ?? String(outcomeFilter)} outcome`;
-  return `${orderWord} ${typeWord} ${outcomeWord}`;
+  const spawnedWord = spawnedOnly ? ' (spawned in this route only)' : '';
+  return `${orderWord} ${typeWord} ${outcomeWord}${spawnedWord}`;
 }
 
 export function actionLabel(action: RouteAction): string {
@@ -101,11 +115,19 @@ export function actionLabel(action: RouteAction): string {
     case 'refill-magic':
       return 'Refill magic (+100, sugar lump)';
     case 'click-onscreen':
-      return `Click onscreen ${clickFilterLabel(action.cookieType, action.outcomeFilter, action.order)}`;
+      return `Click onscreen ${clickFilterLabel(
+        action.cookieType ?? 'any',
+        action.outcomeFilter,
+        action.order ?? 'oldest',
+        Boolean(action.spawnedOnly),
+      )}`;
     case 'change-towers':
+      if (action.auto) return 'Change tower count (auto)';
       return Number.isFinite(action.amount)
         ? `Change tower count to ${action.amount}`
         : 'Change tower count (enter an amount)';
+    case 'wait':
+      return `Wait ${Number.isFinite(action.frames) ? action.frames : '?'} frame${action.frames === 1 ? '' : 's'}`;
     case 'change-season':
       return `Change season to ${seasonLabel(action.season)}`;
     case 'change-auras':
@@ -115,16 +137,26 @@ export function actionLabel(action: RouteAction): string {
   }
 }
 
+/**
+ * CF and EF do not stack with themselves, so they are reported as YES/NO
+ * (present or absent). BS stacks and keeps its count.
+ */
 export function formatUsefulCounts(counts: UsefulCounts): string {
-  const parts: string[] = [];
-  if (counts.cf) parts.push(`${counts.cf} CF`);
-  if (counts.bs) parts.push(`${counts.bs} BS`);
-  if (counts.ef) parts.push(`${counts.ef} EF`);
-  return parts.length ? parts.join(', ') : 'none';
+  return `CF ${counts.cf > 0 ? 'YES' : 'NO'}, BS ${counts.bs}, EF ${counts.ef > 0 ? 'YES' : 'NO'}`;
 }
 
+/** Total useful buffs using CF/EF presence and the BS stack count. */
 export function totalUseful(counts: UsefulCounts): number {
-  return counts.cf + counts.bs + counts.ef;
+  return (counts.cf > 0 ? 1 : 0) + counts.bs + (counts.ef > 0 ? 1 : 0);
+}
+
+/** Compare useful-buff expectations: CF/EF by presence, BS by exact count. */
+export function usefulCountsMatch(expected: UsefulCounts, actual: UsefulCounts): boolean {
+  return (
+    (expected.cf > 0) === (actual.cf > 0) &&
+    expected.bs === actual.bs &&
+    (expected.ef > 0) === (actual.ef > 0)
+  );
 }
 
 export function spellName(spell: SpellId): string {

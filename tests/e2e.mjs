@@ -4,8 +4,8 @@
  *
  * Self-contained: starts the tiny static server, launches a headless Chromium
  * via CDP (Node 22 built-in WebSocket; no Playwright dependency), drives the
- * real DOM, and checks results, problems, examples, route building, responsive
- * layout and console cleanliness.
+ * real DOM, and checks results, problems, route building, responsive layout
+ * and console cleanliness.
  *
  *   npm run test:e2e
  *
@@ -271,11 +271,11 @@ const HELPERS_SOURCE = `(() => {
         const rows = [...document.querySelectorAll('.route-row')];
         let lastWithActions = -1;
         rows.forEach((row, index) => {
-          if (row.querySelector('.route-chip')) lastWithActions = index;
+          if (row.querySelector('.route-chip:not(.start-chip)')) lastWithActions = index;
         });
         let target = lastWithActions === -1 ? 0 : lastWithActions;
         if (lastWithActions !== -1) {
-          const chips = [...rows[lastWithActions].querySelectorAll('.route-chip')];
+          const chips = [...rows[lastWithActions].querySelectorAll('.route-chip:not(.start-chip)')];
           const last = chips[chips.length - 1];
           if (last && last.classList.contains('type-cast')) target += 1;
         }
@@ -326,13 +326,30 @@ const HELPERS_SOURCE = `(() => {
       route() {
         const rows = [...document.querySelectorAll('.route-row')].map((row) => {
           const cell = row.querySelector('.route-cell');
+          const startEl = row.querySelector('.route-chip.start-chip');
           return {
             cast: row.querySelector('.cast-count')?.textContent?.trim() ?? null,
             left: row.querySelector('.route-left')?.innerText.replace(/\\s+/g, ' ').trim() ?? '',
+            castOutcomes: row.querySelector('.cast-outcomes')?.textContent?.trim() ?? null,
+            castRoll: row.querySelector('.cast-roll')?.textContent?.trim() ?? null,
             badges: [...row.querySelectorAll('.row-badge')].map((el) => el.textContent.trim()),
-            chips: [...row.querySelectorAll('.route-chip')].map((el) => ({
+            startChip: startEl
+              ? {
+                  text: startEl.innerText.replace(/\\s+/g, ' ').trim(),
+                  main: startEl.querySelector('.chip-main')?.textContent?.trim() ?? '',
+                  state: startEl.querySelector('.chip-state')?.textContent?.trim() ?? null,
+                  tooltip: startEl.getAttribute('data-tooltip') ?? '',
+                  tag: startEl.tagName,
+                  clickable: startEl.hasAttribute('data-click') || startEl.hasAttribute('data-action-id') || startEl.tagName === 'BUTTON',
+                }
+              : null,
+            chipCount: row.querySelectorAll('.route-chip').length,
+            chips: [...row.querySelectorAll('.route-chip:not(.start-chip)')].map((el) => ({
               id: el.id,
               text: el.innerText.replace(/\\s+/g, ' ').trim(),
+              main: el.querySelector('.chip-main')?.textContent?.trim() ?? '',
+              state: el.querySelector('.chip-state')?.textContent?.trim() ?? null,
+              outcome: el.querySelector('.outcome-chip')?.textContent?.trim() ?? null,
               type: [...el.classList].find((name) => name.startsWith('type-')) ?? null,
               problem: el.classList.contains('has-problem'),
             })),
@@ -352,6 +369,7 @@ const HELPERS_SOURCE = `(() => {
         return {
           rows,
           rowCount: rows.length,
+          tableHead: [...document.querySelectorAll('.route-table thead th')].map((th) => th.textContent.trim()),
           chips: rows.flatMap((row) => row.chips),
           selectedCellId: document.querySelector('.route-cell.is-selected')?.id ?? null,
           toolbarOpen: !!toolbar,
@@ -363,8 +381,13 @@ const HELPERS_SOURCE = `(() => {
             disabled: bubble.disabled,
           })),
           pickers: [...document.querySelectorAll('.picker-chip')].map((button) => button.textContent.replace(/\\s+/g, ' ').trim()),
+          pickerIndexes: [...document.querySelectorAll('.picker-chip .picker-index')].map((el) => el.textContent.trim()),
           editor: document.querySelector('.modify-editor')?.innerText.replace(/\\s+/g, ' ').trim() ?? null,
+          editorHeading: document.querySelector('.modify-editor h4')?.textContent?.trim() ?? null,
           editorFields: [...document.querySelectorAll('.modify-editor [data-action-field]')].map((el) => el.dataset.actionField),
+          modifyInfo: document.querySelector('.modify-info')?.innerText.replace(/\\s+/g, ' ').trim() ?? null,
+          modifyInfoExpanded: document.getElementById('modify-info-toggle')?.getAttribute('aria-expanded') ?? null,
+          modifyTooltips: document.querySelectorAll('#route-modify-popover [data-tooltip]').length,
           removeDisabled: document.querySelector('#remove-last-row')?.disabled ?? null,
           toolbarNotice: document.querySelector('.route-toolbar-note')?.textContent?.trim() ?? null,
           armedDelete: document.getElementById('route-toolbar-delete')?.getAttribute('aria-pressed') ?? null,
@@ -386,9 +409,8 @@ const HELPERS_SOURCE = `(() => {
           [...tr.querySelectorAll('th,td')].map((x) => x.textContent.trim()));
         const steps = [...document.querySelectorAll('.steps-table tbody tr')].map((tr) =>
           [...tr.querySelectorAll('td')].map((x) => x.textContent.trim()));
-        const useful = [...document.querySelectorAll('.useful-event')].map((li) =>
-          li.textContent.replace(/\\s+/g, ' ').trim());
         const routeChips = document.querySelectorAll('.route-chip').length;
+        const actionChips = document.querySelectorAll('.route-chip:not(.start-chip)').length;
         const problemChips = document.querySelectorAll('.route-chip.has-problem').length;
         const detailsOpen = [...document.querySelectorAll('.subdetails')].map((d) => ({ open: d.open, summary: d.querySelector('summary')?.textContent?.trim() ?? '' }));
         const resultText = document.getElementById('result-region')?.innerText ?? '';
@@ -399,7 +421,16 @@ const HELPERS_SOURCE = `(() => {
           const value = stat.querySelector('.stat-value')?.textContent?.trim();
           if (label) stats[label] = value ?? '';
         }
-        return { badge, title, description, problems, buffRows, steps, useful, routeChips, problemChips, detailsOpen, resultText, fullText, stats };
+        const pendingChips = [...document.querySelectorAll('.pending-chip')].map((el) => el.textContent.trim());
+        const frameChips = [...document.querySelectorAll('.frame-chip')].map((el) => el.textContent.trim());
+        const traceEvents = [...document.querySelectorAll('.trace-event')];
+        const traceStates = traceEvents.map((event) => event.querySelector('.trace-state')?.textContent?.trim() ?? null);
+        const traceActionChips = [...document.querySelectorAll('.trace-event .action-chip')].map((el) => el.textContent.trim());
+        const traceStatesLast = traceEvents.length > 0 && traceEvents.every((event) => {
+          const state = event.querySelector('.trace-state');
+          return !state || event.lastElementChild === state;
+        });
+        return { badge, title, description, problems, buffRows, steps, routeChips, actionChips, problemChips, detailsOpen, pendingChips, frameChips, traceStates, traceActionChips, traceStatesLast, resultText, fullText, stats };
       },
       snapshot() {
         return {
@@ -411,10 +442,10 @@ const HELPERS_SOURCE = `(() => {
           metamax: document.getElementById('start-metamax')?.value ?? null,
           initTowers: document.getElementById('start-initial-towers')?.value ?? null,
           initMagic: document.getElementById('start-initial-magic')?.value ?? null,
-          expCf: document.getElementById('expected-cf')?.value ?? null,
+          expCf: document.getElementById('expected-cf')?.checked ?? null,
           expBs: document.getElementById('expected-bs')?.value ?? null,
-          expEf: document.getElementById('expected-ef')?.value ?? null,
-          magicHint: document.getElementById('magic-hint')?.textContent?.trim() ?? '',
+          expEf: document.getElementById('expected-ef')?.checked ?? null,
+          magicHint: (document.getElementById('start-initial-magic-field')?.getAttribute('data-tooltip') ?? '').replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim(),
           expectedTotal: document.getElementById('expected-total')?.textContent?.trim() ?? '',
           rowCount: document.querySelectorAll('.route-row').length,
           routeChips: document.querySelectorAll('.route-chip').length,
@@ -422,7 +453,6 @@ const HELPERS_SOURCE = `(() => {
           tableVisible: !!document.querySelector('.route-table'),
           seedNote: document.querySelector('.route-seed-note')?.textContent?.trim() ?? null,
           placeholder: !!document.querySelector('#result-region .result-placeholder'),
-          example: document.getElementById('example-select')?.value ?? '',
           cookieRows: document.querySelectorAll('.start-cookie-row').length,
           cookieSummary: [...document.querySelectorAll('.subsection-head .total-chip')].map((e) => e.textContent.trim()),
           uncheckedLabels: [...document.querySelectorAll('input, select')].filter((el) => !(el.labels && el.labels.length)).map((el) => el.id || el.name || el.dataset.startField || el.dataset.actionField || el.tagName),
@@ -597,56 +627,139 @@ async function run() {
   };
 
   const setExpected = async (cf = '0', bs = '0', ef = '0') => {
-    for (const [selector, value] of [
-      ['#expected-cf', cf],
-      ['#expected-bs', bs],
-      ['#expected-ef', ef],
-    ]) {
-      await page.eval(`window.__t.setValue(${JSON.stringify(selector)}, ${JSON.stringify(value)})`);
+    await page.eval(`window.__t.setCheckbox('#expected-cf', ${Number(cf) > 0})`);
+    await page.eval(`window.__t.setValue('#expected-bs', ${JSON.stringify(bs)})`);
+    await page.eval(`window.__t.setCheckbox('#expected-ef', ${Number(ef) > 0})`);
+  };
+
+  const removedStatLabels = ['Towers', 'All-time casts', 'Sugar-lump refills', 'Season', 'Auras'];
+  const assertRemovedStats = (r) => {
+    for (const label of removedStatLabels) {
+      assert.equal(Object.hasOwn(r.stats, label), false, `final state should not have the ${label} stat`);
     }
   };
 
-  await step('initial page loads with title, defaults, planner table and predictions', async () => {
-    const s = await page.eval('window.__t.snapshot()');
+  await step('initial page loads blank; the table appears after entering a start', async () => {
+    let s = await page.eval('window.__t.snapshot()');
     assert.equal(s.title, 'Grimoire Route Checker');
     assert.match(s.h1, /Grimoire Route Checker/);
-    assert.equal(s.seed, 'abcde');
-    assert.equal(s.cast, '0');
-    assert.equal(s.level, '1');
-    assert.equal(s.metamax, '12');
+    assert.equal(s.seed, '');
+    assert.equal(s.cast, '');
+    assert.equal(s.level, '');
+    assert.equal(s.metamax, '');
     assert.equal(s.initTowers, '');
     assert.equal(s.initMagic, '');
-    assert.equal(s.expCf, '0');
-    assert.equal(s.rowCount, 2);
-    assert.equal(s.tableVisible, true);
-    assert.equal(s.seedNote, null);
+    assert.equal(s.expCf, false);
+    assert.equal(s.expBs, '');
+    assert.equal(s.expEf, false);
+    assert.equal(s.rowCount, 0);
+    assert.equal(s.tableVisible, false);
+    assert.match(s.seedNote, /Enter a game seed/);
     assert.equal(s.toolbarOpen, false);
     assert.equal(s.placeholder, true);
-    assert.match(s.magicHint, /max magic 17/);
-    assert.match(s.magicHint, /Initial magic defaults to full \(17\)/);
+    assert.match(s.magicHint, /Enter a whole-number tower level/);
     assert.equal(s.expectedTotal, '0 total');
     assert.deepEqual(s.uncheckedLabels, []);
     assert.deepEqual(s.duplicateIds, []);
     assert.equal(s.overflow, false);
+    assert.equal(s.routeChips, 0);
+    assert.equal(await page.eval(`!!document.getElementById('example-select')`), false);
+    assert.equal(await page.eval(`document.querySelectorAll('.checkbox, .checkbox-field').length`), 0);
+    assert.equal(await page.eval(`document.querySelectorAll('.inline-grid')[0]?.children.length ?? 0`), 3);
+    assert.equal(await page.eval(`document.querySelectorAll('.inline-grid')[1]?.children.length ?? 0`), 3);
+    assert.equal(await page.eval(`document.querySelector('label[for="start-initial-towers"]')?.textContent ?? ''`), 'Initial towers (optional)');
+    assert.equal(await page.eval(`document.getElementById('start-initial-towers')?.placeholder ?? ''`), 'tower count');
+    assert.equal(await page.eval(`document.getElementById('start-initial-magic')?.placeholder ?? ''`), 'magic');
 
-    const route = await page.eval('window.__t.route()');
+    // Default gray hints are one-word descriptors; the split inputs use the
+    // required "max magic" / "tower count" pair.
+    const placeholders = await page.eval(`({
+      seed: document.getElementById('start-seed')?.placeholder ?? null,
+      cast: document.getElementById('start-cast-count')?.placeholder ?? null,
+      level: document.getElementById('start-tower-level')?.placeholder ?? null,
+      metamaxMagic: document.getElementById('start-metamax-magic')?.placeholder ?? null,
+      metamaxTowers: document.getElementById('start-metamax')?.placeholder ?? null,
+      initialTowersMagic: document.getElementById('start-initial-towers-magic')?.placeholder ?? null,
+      initialTowers: document.getElementById('start-initial-towers')?.placeholder ?? null,
+      initialMagic: document.getElementById('start-initial-magic')?.placeholder ?? null,
+      expectedBs: document.getElementById('expected-bs')?.placeholder ?? null,
+    })`);
+    assert.deepEqual(placeholders, {
+      seed: 'seed',
+      cast: 'count',
+      level: 'level',
+      metamaxMagic: 'max magic',
+      metamaxTowers: 'tower count',
+      initialTowersMagic: 'max magic',
+      initialTowers: 'tower count',
+      initialMagic: 'magic',
+      expectedBs: 'count',
+    });
+
+    // Fill the standard start to test the table, predictions and start chip.
+    await setStart();
+    s = await page.eval('window.__t.snapshot()');
+    assert.equal(s.seed, 'abcde');
+    assert.equal(s.cast, '0');
+    assert.equal(s.level, '1');
+    assert.equal(s.metamax, '12');
+    assert.equal(s.tableVisible, true);
+    assert.match(s.magicHint, /max magic 17/);
+    assert.match(s.magicHint, /Initial magic defaults to full \(17\)/);
+
+    // Split start inputs: left is max magic, right is the tower count.
+    assert.equal(await page.eval(`document.getElementById('start-metamax-magic')?.dataset.startField ?? ''`), 'metamaxMagic');
+    assert.equal(await page.eval(`document.getElementById('start-initial-towers-magic')?.dataset.startField ?? ''`), 'initialTowersMagic');
+    assert.equal(await page.eval(`document.getElementById('start-metamax')?.value ?? ''`), '12');
+    assert.equal(await page.eval(`document.getElementById('start-metamax-magic')?.value ?? ''`), '17');
+    assert.equal(await page.eval(`document.getElementById('start-initial-towers-magic')?.value ?? ''`), '17');
+    assert.equal(s.routeChips, 1);
+    assert.equal(await page.eval(`document.querySelectorAll('.route-chip:not(.start-chip)').length`), 0);
+    let route = await page.eval('window.__t.route()');
     assert.equal(route.rowCount, 2);
     assert.equal(route.rows[0].cast, 'Cast #0');
     assert.equal(route.rows[1].cast, 'Cast #1');
-    assert.match(route.rows[0].left, /Magic 17/i);
-    assert.match(route.rows[0].left, /Towers 12/i);
-    assert.match(route.rows[0].left, /Max magic 17/i);
+    assert.deepEqual(route.tableHead, ['Cast / outcomes', 'Prediction / planned actions']);
+    assert.match(route.rows[0].left, /^Cast #0\b/);
+    assert.doesNotMatch(route.rows[0].left, /Magic 17|Towers 12|Max magic 17/i);
+    assert.equal(route.rows[0].castOutcomes, 'L / L / G!CBG');
+    assert.equal(route.rows[0].castRoll, '0.09656340');
+    assert.match(route.rows[0].castRoll, /^\d\.\d{8}$/);
+    assert.match(route.rows[1].castRoll, /^\d\.\d{8}$/);
+    assert.equal(await page.eval(`document.querySelector('.route-left .cast-outcomes')?.nextElementSibling?.className ?? ''`), 'cast-roll');
     assert.equal(route.rows[0].predictions.length, 2);
     assert.equal(route.rows[0].predictions[0].label, 'Default');
     assert.equal(route.rows[0].predictions[1].label, "Valentine's");
     assert.ok(route.rows[0].predictions[0].outcome.length > 0);
     assert.equal(route.rows[0].predictions[0].current, true);
     assert.equal(route.rows[0].predictions[1].current, false);
-    assert.match(route.rows[0].warning, /FtHoF costs 20 magic/);
+    assert.equal(route.rows[1].predictions.length, 2);
+    assert.match(route.rows[0].warning, /FtHoF costs 20 magic; this row currently has 17\./);
+    assert.doesNotMatch(route.rows[0].warning, /predicted outcomes are shown anyway/i);
+
+    // The first row carries a fixed, non-interactive start chip showing the
+    // standard magic / max magic form; it is not an action chip.
+    assert.equal(route.rows[0].startChip.main, '0. Start');
+    assert.equal(route.rows[0].startChip.state, '17 / 17');
+    assert.match(route.rows[0].startChip.text, /^0\. Start 17 \/ 17$/);
+    assert.match(route.rows[0].startChip.tooltip, /magic \/ max magic/);
+    assert.doesNotMatch(route.rows[0].startChip.tooltip, /tower/i);
+    assert.equal(route.rows[0].startChip.tag, 'SPAN');
+    assert.equal(route.rows[0].startChip.clickable, false);
+    assert.equal(route.rows[0].chips.length, 0);
+    assert.equal(route.rows[0].chipCount, 1);
+    assert.equal(route.rows[1].startChip, null);
+    assert.equal(route.rows[1].chipCount, 0);
     assert.equal(route.rows[1].unreached, true);
     assert.match(route.rows[1].status, /Not reached/);
-    assert.deepEqual(route.rows[1].badges, ['Unreached']);
+    assert.deepEqual(route.rows[1].badges, []);
+    assert.deepEqual(route.rows[0].badges, []);
     assert.equal(route.removeDisabled, false);
+
+    // Footer is a single exact line.
+    assert.equal(await page.eval(`document.querySelectorAll('.app-footer p').length`), 1);
+    assert.equal(await page.eval(`[...document.querySelectorAll('.app-footer p')].map((p) => p.textContent).join('')`), 'Grimoire Route Checker · Not affiliated with Orteil / Dashnet');
+    assert.equal(await page.eval(`document.querySelectorAll('.footer-small').length`), 0);
     await saveScreenshot('01-initial.png');
 
     // The table exists only while the seed is non-empty. Clearing it hides the
@@ -660,20 +773,151 @@ async function run() {
     hidden = await page.eval('window.__t.snapshot()');
     assert.equal(hidden.tableVisible, true);
     assert.equal(hidden.rowCount, 2);
+
+    // An invalid start keeps the table but shows em dashes for the compact
+    // outcomes and the roll line instead of a number.
+    await page.eval(`window.__t.setValue('#start-tower-level', '0')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].castOutcomes, '— / — / —');
+    assert.equal(route.rows[0].castRoll, '—');
+    assert.equal(route.rows[1].castRoll, '—');
+    await page.eval(`window.__t.setValue('#start-tower-level', '1')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].castOutcomes, 'L / L / G!CBG');
+  });
+
+  await step('hints are hover tooltips and Shift hides them', async () => {
+    const tip = await page.eval(`(() => {
+      const trigger = document.getElementById('start-tower-level');
+      if (!trigger) throw new Error('Missing tower level input');
+      trigger.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const tooltip = document.getElementById('app-tooltip');
+      const shown = !!tooltip && !tooltip.hidden;
+      const text = tooltip?.textContent?.replace(/\\s+/g, ' ').trim() ?? '';
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
+      const hiddenOnShift = !!tooltip && tooltip.hidden;
+      document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true }));
+      trigger.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+      const hiddenAfterOut = !!tooltip && tooltip.hidden;
+      return {
+        shown,
+        text,
+        hiddenOnShift,
+        hiddenAfterOut,
+        visibleHintCount: document.querySelectorAll('.field-hint, .hint, .action-note, .popover-hint, .table-note').length,
+        nativeTitleCount: document.querySelectorAll('[title]').length,
+      };
+    })()`);
+    assert.equal(tip.shown, true);
+    assert.match(tip.text, /Wizard tower level/);
+    assert.equal(tip.hiddenOnShift, true);
+    assert.equal(tip.hiddenAfterOut, true);
+    assert.equal(tip.visibleHintCount, 0);
+    assert.equal(tip.nativeTitleCount, 0);
+  });
+
+  await step('split start inputs keep max magic and towers in sync for the tower level', async () => {
+    await setStart();
+    const splitValues = () => page.eval(`({
+      metamax: document.getElementById('start-metamax')?.value ?? null,
+      metamaxMagic: document.getElementById('start-metamax-magic')?.value ?? null,
+      initialTowers: document.getElementById('start-initial-towers')?.value ?? null,
+      initialTowersMagic: document.getElementById('start-initial-towers-magic')?.value ?? null,
+      initialTowersPlaceholder: document.getElementById('start-initial-towers')?.placeholder ?? null,
+    })`);
+    let v = await splitValues();
+    assert.equal(v.metamax, '12');
+    assert.equal(v.metamaxMagic, '17');
+    assert.equal(v.initialTowers, '');
+    assert.equal(v.initialTowersMagic, '17');
+    assert.equal(v.initialTowersPlaceholder, 'tower count');
+
+    // Editing the metamax tower side updates its max-magic side and the
+    // effective initial-towers max magic (blank initial towers = metamax).
+    await page.eval(`window.__t.setValue('#start-metamax', '21')`);
+    v = await splitValues();
+    assert.equal(v.metamax, '21');
+    assert.equal(v.metamaxMagic, '23');
+    assert.equal(v.initialTowersMagic, '23');
+
+    // Editing the initial tower count updates its max-magic side.
+    await page.eval(`window.__t.setValue('#start-initial-towers', '5')`);
+    v = await splitValues();
+    assert.equal(v.initialTowers, '5');
+    assert.equal(v.initialTowersMagic, '10');
+
+    // Editing the initial max-magic side updates the tower count.
+    await page.eval(`window.__t.setValue('#start-initial-towers-magic', '16')`);
+    v = await splitValues();
+    assert.equal(v.initialTowersMagic, '16');
+    assert.equal(v.initialTowers, '11');
+
+    // A max magic that is not achievable is normalized on change to the
+    // lowest achievable value above the request (6 -> 2 towers / 7 max magic).
+    v = await page.eval(`(() => {
+      const input = document.getElementById('start-initial-towers-magic');
+      input.value = '6';
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return {
+        right: document.getElementById('start-initial-towers')?.value ?? null,
+        left: document.getElementById('start-initial-towers-magic')?.value ?? null,
+      };
+    })()`);
+    assert.equal(v.right, '2');
+    assert.equal(v.left, '7');
+
+    // Restore 16 at level 1, then commit level 2: max magic 23 and 16 are
+    // preserved with new tower counts for the new level.
+    await page.eval(`window.__t.setValue('#start-initial-towers-magic', '16')`);
+    await page.eval(`window.__t.setValue('#start-tower-level', '2')`);
+    v = await splitValues();
+    assert.equal(v.metamax, '14');
+    assert.equal(v.metamaxMagic, '23');
+    assert.equal(v.initialTowers, '4');
+    assert.equal(v.initialTowersMagic, '16');
+
+    // Reset to the defaults used by the remaining steps.
+    await setStart();
+    await setExpected();
+    v = await splitValues();
+    assert.equal(v.metamax, '12');
+    assert.equal(v.metamaxMagic, '17');
+    assert.equal(v.initialTowers, '');
+    assert.equal(v.initialTowersMagic, '17');
+    assert.equal(v.initialTowersPlaceholder, 'tower count');
   });
 
   await step('empty route with zero expected buffs is WORKING', async () => {
+    await setStart();
+    await setExpected();
     await page.eval('window.__t.check()');
     const r = await page.eval('window.__t.result()');
     assert.equal(r.badge, 'WORKING');
     assert.equal(r.title, 'Route is valid');
     assert.equal(r.problems.length, 0);
-    assert.equal(r.routeChips, 0);
+    assert.equal(r.routeChips, 1);
+    assert.equal(r.actionChips, 0);
     assert.equal(r.steps.length, 0);
     assert.equal(r.problemChips, 0);
     assert.deepEqual(r.buffRows[3], ['Total', '0', '0', '✓']);
-    assert.match(r.resultText, /No useful buffs were gained/);
     assert.match(r.fullText, /The route has no actions/);
+    // The useful-buffs-gained section is gone.
+    assert.doesNotMatch(r.resultText, /Useful buffs gained/);
+    assert.equal(await page.eval(`document.querySelectorAll('.useful-event, .useful-event-list').length`), 0);
+    // Final state: frame has seconds, only the remaining stat boxes render,
+    // and empty onscreen/pending boxes are omitted entirely.
+    assert.equal(r.stats['Frame'], '0 (0s)');
+    assert.equal(r.stats['Final magic / max'], '17 / 17');
+    assert.equal(r.stats['Active buffs (no expiry tracking)'], 'none');
+    assertRemovedStats(r);
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (0)'), false);
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (1)'), false);
+    assert.equal(Object.hasOwn(r.stats, 'Pending GFD resolves (0)'), false);
+    // Action summary and simulation trace are both present but collapsed.
+    assert.ok(r.detailsOpen.some((d) => d.summary.startsWith('Action summary (0 actions)')));
+    assert.ok(r.detailsOpen.some((d) => d.summary.startsWith('Simulation trace')));
+    assert.ok(r.detailsOpen.every((d) => d.open === false), JSON.stringify(r.detailsOpen));
+    assert.equal(await page.eval(`document.querySelectorAll('.subdetails[open]').length`), 0);
     assert.equal(await page.eval(`!!document.querySelector('#result-region .result-placeholder')`), false);
     assert.equal(await page.eval(`!!document.querySelector('.route-toolbar')`), false);
   });
@@ -701,8 +945,10 @@ async function run() {
     await page.eval('window.__t.openAdd()');
     route = await page.eval('window.__t.route()');
     assert.equal(route.panel, 'route-add-popover');
-    assert.equal(route.addBubbles.length, 8);
+    assert.equal(route.addBubbles.length, 9);
     assert.ok(route.addBubbles.some((bubble) => bubble.type === 'cast' && !bubble.disabled));
+    assert.ok(route.addBubbles.some((bubble) => bubble.type === 'wait' && bubble.label === '+ Wait frames' && !bubble.disabled));
+    assert.ok(route.addBubbles.some((bubble) => bubble.type === 'click-onscreen'));
     await page.eval(`document.querySelector('h1').click()`);
     route = await page.eval('window.__t.route()');
     assert.equal(route.panel, null);
@@ -714,8 +960,14 @@ async function run() {
     route = await page.eval('window.__t.route()');
     assert.equal(route.panel, 'route-add-popover');
     assert.equal(route.rows[0].chips.length, 1);
+    assert.equal(route.rows[0].startChip.main, '0. Start');
+    assert.equal(route.rows[0].startChip.state, '23 / 23');
     assert.equal(route.rows[0].predictions.length, 0);
-    assert.match(route.rows[0].chips[0].text, /Cast Force the Hand of Fate.*Click Frenzy/);
+    assert.match(route.rows[0].chips[0].text, /^1\. Cast Force the Hand of Fate\b/);
+    assert.match(route.rows[0].chips[0].text, /Click Frenzy/);
+    assert.equal(route.rows[0].chips[0].main, '1. Cast Force the Hand of Fate');
+    assert.equal(route.rows[0].chips[0].state, '0 / 23');
+    assert.equal(route.rows[0].chips[0].outcome, 'Click Frenzy');
     assert.equal(route.addBubbles.find((bubble) => bubble.type === 'cast').disabled, true);
     assert.deepEqual(route.rows[0].badges, []);
     assert.deepEqual(route.rows[1].badges, []);
@@ -732,7 +984,10 @@ async function run() {
     await page.eval(`window.__t.click('#add-action-click-onscreen')`);
     route = await page.eval('window.__t.route()');
     assert.equal(route.rows[1].chips.length, 1);
-    assert.match(route.rows[1].chips[0].text, /Click golden cookie.*Click Frenzy/);
+    assert.match(route.rows[1].chips[0].text, /^2\. Click cookie\b/);
+    assert.match(route.rows[1].chips[0].text, /Click Frenzy/);
+    assert.equal(route.rows[1].startChip, null);
+    assert.equal(route.rows[1].chips[0].state, null);
     assert.equal(route.rows[1].unreached, false);
     assert.equal(route.rows[2].unreached, true);
     await saveScreenshot('02-route-table.png');
@@ -768,10 +1023,170 @@ async function run() {
     assert.equal(route.selectedCellId, null);
   });
 
+  await step('wait action, 0-frame casts and plain frame displays', async () => {
+    await page.eval('window.__t.clearRoute()');
+    await setStart({ cast: '5', metamax: '21' });
+    await setExpected();
+
+    // Wait is a new add-menu action: default 1 frame, editable Frames field.
+    await page.eval(`window.__t.addAction('wait')`);
+    let route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips.length, 1);
+    assert.equal(route.rows[0].chips[0].main, '1. Wait 1 frame');
+    assert.equal(route.rows[0].chips[0].state, null);
+    await page.eval('window.__t.clickChip(1)');
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.editorHeading, 'Action 1 parameters');
+    assert.deepEqual(route.editorFields, ['frames']);
+    const waitEditor = await page.eval(`({
+      id: document.getElementById('modify-action-wait')?.id ?? null,
+      field: document.getElementById('modify-action-wait')?.dataset.actionField ?? null,
+      value: document.getElementById('modify-action-wait')?.value ?? null,
+      label: document.querySelector('label[for="modify-action-wait"]')?.textContent?.trim() ?? null,
+    })`);
+    assert.equal(waitEditor.id, 'modify-action-wait');
+    assert.equal(waitEditor.field, 'frames');
+    assert.equal(waitEditor.value, '1');
+    assert.equal(waitEditor.label, 'Frames');
+    await page.eval(`window.__t.setActionField(1, 'frames', '5')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips[0].main, '1. Wait 5 frames');
+
+    // Add a GFD cast after the wait. Trace frames render as "frame N" and
+    // trace actions as "row N"; the final Frame stat includes seconds.
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.setActionField(2, 'spell', 'gfd')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips.length, 2);
+    assert.match(route.rows[0].chips[1].main, /^2\. Cast Gambler's Fever Dream$/);
+    assert.equal(route.rows[0].chips[1].state, '19 / 23');
+    assert.match(route.rows[0].chips[1].outcome, /^Chose /);
+    await page.eval('window.__t.check()');
+    let r = await page.eval('window.__t.result()');
+    assert.equal(r.badge, 'WORKING');
+    assert.equal(r.stats['Frame'], '6 (0.20s)');
+    assert.equal(r.stats['Final magic / max'], '19 / 23');
+    assert.equal(r.steps[0][2], '0 → 5');
+    assert.equal(r.steps[1][2], '5 → 6');
+    // Unchanged action-summary cells show a single value, not "x → x".
+    assert.deepEqual(r.steps[0].slice(3), ['23', '23', '21', '5', '0', '0']);
+    assert.deepEqual(r.steps[1].slice(3), ['23 → 19', '23', '21', '5 → 6', '0', '0 → 1']);
+    // Onscreen/pending stat boxes are omitted when empty and shown when used.
+    assert.equal(Object.hasOwn(r.stats, 'Pending GFD resolves (1)'), true);
+    assert.match(r.stats['Pending GFD resolves (1)'], /resolves 35/);
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (0)'), false);
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (1)'), false);
+    assert.ok(r.pendingChips.length === 1);
+    assert.match(r.pendingChips[0], /resolves 35$/);
+    assert.ok(r.frameChips.length > 0);
+    assert.ok(r.frameChips.every((text) => /^frame \d+$/.test(text)), `frame chips: ${JSON.stringify(r.frameChips)}`);
+    assert.ok(r.traceActionChips.length > 0);
+    assert.ok(r.traceActionChips.every((text) => /^row \d+$/.test(text)), `trace action chips: ${JSON.stringify(r.traceActionChips)}`);
+    assert.ok(r.traceActionChips.includes('row 1') && r.traceActionChips.includes('row 2'));
+    assert.ok(r.traceStates.length > 0);
+    assert.ok(r.traceStates.every((text) => /^\d+(?:\.\d+)? \/ \d+(?:\.\d+)?, \d+GCs?, \d+ pending$/.test(text ?? '')), `trace states: ${JSON.stringify(r.traceStates)}`);
+    assert.ok(r.traceStates.some((text) => /, 0GCs, 1 pending$/.test(text ?? '')));
+    assert.equal(r.traceStatesLast, true);
+    assert.ok(r.detailsOpen.every((d) => d.open === false), JSON.stringify(r.detailsOpen));
+    await saveScreenshot('05-wait-gfd.png');
+
+    // A zero-frame GFD cast at frame 0 leaves pending due frame 30.
+    await page.eval(`window.__t.setActionField(1, 'frames', '0')`);
+    await page.eval('window.__t.check()');
+    r = await page.eval('window.__t.result()');
+    assert.equal(r.stats['Frame'], '1 (0.03s)');
+    assert.equal(r.steps[0][2], '0');
+    assert.equal(r.steps[1][2], '0 → 1');
+    assert.match(r.pendingChips[0], /resolves 30$/);
+    assert.doesNotMatch(r.pendingChips[0], /resolves f30/);
+
+    // The cast's 0-frames checkbox makes it instant.
+    await page.eval('window.__t.clickChip(2)');
+    route = await page.eval('window.__t.route()');
+    assert.ok(route.editorFields.includes('spell'));
+    assert.ok(route.editorFields.includes('zeroFrames'));
+    assert.equal(route.editorHeading, 'Action 2 parameters');
+    const zeroFrames = await page.eval(`({
+      id: document.getElementById('modify-action-zero-frames')?.id ?? null,
+      field: document.getElementById('modify-action-zero-frames')?.dataset.actionField ?? null,
+      checked: document.getElementById('modify-action-zero-frames')?.checked ?? null,
+      label: document.getElementById('modify-action-zero-frames')?.labels?.[0]?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+    })`);
+    assert.equal(zeroFrames.id, 'modify-action-zero-frames');
+    assert.equal(zeroFrames.field, 'zeroFrames');
+    assert.equal(zeroFrames.checked, false);
+    assert.equal(zeroFrames.label, '0-frames');
+    await page.eval(`window.__t.setCheckbox('#modify-action-zero-frames', true)`);
+    await page.eval('window.__t.check()');
+    r = await page.eval('window.__t.result()');
+    assert.equal(r.stats['Frame'], '0 (0s)');
+    assert.equal(r.steps[1][2], '0');
+    assert.match(r.pendingChips[0], /resolves 30$/);
+    await saveScreenshot('05b-zero-frames.png');
+
+    // Refill magic never embeds a state chip.
+    await page.eval('window.__t.clearRoute()');
+    await setStart({ cast: '5', metamax: '21' });
+    await setExpected();
+    await page.eval(`window.__t.addAction('refill-magic')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips[0].main, '1. Refill magic');
+    assert.equal(route.rows[0].chips[0].state, null);
+    await page.eval(`document.getElementById('route-toolbar-close')?.click()`);
+  });
+
+  await step('final state refill notes, hidden boxes and removed useful-buffs section', async () => {
+    // One counted refill: singular note, the onscreen-cookie box appears, and
+    // the pending box stays hidden.
+    await page.eval('window.__t.clearRoute()');
+    await page.eval('window.__t.clearCookies()');
+    await setStart({ cast: '5', metamax: '21' });
+    await setExpected();
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('refill-magic')`);
+    await page.eval('window.__t.check()');
+    let r = await page.eval('window.__t.result()');
+    assert.equal(r.badge, 'WORKING');
+    assert.equal(r.stats['Frame'], '1 (0.03s)');
+    assert.equal(r.stats['Final magic / max'], '23 / 23 (refilled 1 time)');
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (1)'), true);
+    assert.match(r.stats['Onscreen cookies (1)'], /FtHoF golden cookie — Click Frenzy/);
+    assert.equal(Object.hasOwn(r.stats, 'Pending GFD resolves (0)'), false);
+    assert.equal(Object.hasOwn(r.stats, 'Pending GFD resolves (1)'), false);
+    assertRemovedStats(r);
+    // The useful-buffs-gained section and its DOM are gone.
+    assert.doesNotMatch(r.resultText, /Useful buffs gained/);
+    assert.equal(await page.eval(`document.querySelectorAll('.useful-event, .useful-event-list').length`), 0);
+    assert.ok(r.detailsOpen.every((d) => d.open === false), JSON.stringify(r.detailsOpen));
+
+    // Two counted refills use the plural note; two unclicked spawned cookies
+    // are listed in the onscreen box.
+    await page.eval('window.__t.clearRoute()');
+    await page.eval('window.__t.clearCookies()');
+    await setStart({ cast: '5', metamax: '21' });
+    await setExpected();
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('refill-magic')`);
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('refill-magic')`);
+    await page.eval('window.__t.check()');
+    r = await page.eval('window.__t.result()');
+    assert.equal(r.badge, 'WORKING');
+    assert.equal(r.stats['Frame'], '2 (0.07s)');
+    assert.equal(r.stats['Final magic / max'], '23 / 23 (refilled 2 times)');
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (2)'), true);
+    assert.equal(Object.hasOwn(r.stats, 'Pending GFD resolves (0)'), false);
+    assertRemovedStats(r);
+    assert.doesNotMatch(r.resultText, /Useful buffs gained/);
+  });
+
   await step('Modify actions, insert before casts, arm delete and swap tools', async () => {
     await page.eval('window.__t.clearRoute()');
     await setStart({ cast: '4', metamax: '21' });
     await setExpected();
+    const startRoute = await page.eval('window.__t.route()');
+    assert.equal(startRoute.rows[0].castOutcomes, 'L / CF / G!ST');
+    assert.equal(startRoute.rows[0].castRoll, '0.31043393');
 
     await page.eval(`window.__t.addAction('change-season')`);
     await page.eval(`window.__t.addAction('cast')`);
@@ -779,14 +1194,18 @@ async function run() {
     let route = await page.eval('window.__t.route()');
     assert.equal(route.rows[0].chips.length, 2);
     assert.equal(route.rows[1].chips.length, 1);
-    assert.match(route.rows[1].chips[0].text, /Click golden cookie.*Click Frenzy/);
+    assert.match(route.rows[1].chips[0].text, /^3\. Click cookie\b.*Click Frenzy/);
+    assert.equal(route.rows[0].chips[0].main, "1. Change season to Valentine's Day");
+    assert.equal(route.rows[0].chips[0].state, null);
 
     // Direct chip click opens Modify for that action. Non-FtHoF casts show the
     // spell instead of an FtHoF outcome.
     await page.eval(`window.__t.setActionField(2, 'spell', 'hc')`);
     route = await page.eval('window.__t.route()');
     assert.equal(route.rowCount, 3);
-    assert.equal(route.rows[0].chips[1].text, "Cast Haggler's Charm");
+    assert.match(route.rows[0].chips[1].text, /^2\. Cast Haggler's Charm\b/);
+    assert.equal(route.rows[0].chips[1].outcome, null);
+    assert.equal(route.rows[0].chips[1].state, '11 / 23');
     assert.match(route.rows[1].chips[0].text, /No matching cookie/);
     await page.eval(`window.__t.setActionField(2, 'spell', 'fthof')`);
     route = await page.eval('window.__t.route()');
@@ -796,7 +1215,7 @@ async function run() {
     // row's outcome. Cast 4 is Lucky by default and Click Frenzy in Valentine's.
     await page.eval(`window.__t.setActionField(1, 'season', 'none')`);
     route = await page.eval('window.__t.route()');
-    assert.equal(route.rows[0].chips[0].text, 'Change season to No season / Christmas');
+    assert.equal(route.rows[0].chips[0].main, '1. Change season to No season / Christmas');
     assert.match(route.rows[0].chips[1].text, /Lucky/);
     assert.match(route.rows[1].chips[0].text, /Lucky/);
     await page.eval(`window.__t.setActionField(1, 'season', 'valentines')`);
@@ -812,11 +1231,35 @@ async function run() {
     assert.equal(route.panel, 'route-modify-popover');
     assert.equal(route.editor, null);
     assert.equal(route.pickers.length, 1);
+    assert.deepEqual(route.pickerIndexes, ['3.']);
+    assert.match(route.pickers[0], /^3\. Click cookie/);
+    assert.equal(route.modifyInfo, null);
     await page.eval(`document.querySelector('.picker-chip').click()`);
     route = await page.eval('window.__t.route()');
     assert.ok(route.editor);
-    assert.ok(route.editorFields.includes('cookieType'));
+    assert.equal(route.editorHeading, 'Action 3 parameters');
+    assert.ok(route.editorFields.includes('outcomeFilter'));
+    assert.ok(route.editorFields.includes('spawnedOnly'));
+    assert.equal(route.editorFields.includes('cookieType'), false);
+    assert.equal(route.editorFields.includes('order'), false);
+
+    // The modify popover has no hover tooltips; its info button toggles a help
+    // box showing the selected action's note instead.
+    assert.equal(route.modifyTooltips, 0);
+    assert.equal(route.modifyInfoExpanded, 'false');
+    assert.equal(await page.eval(`document.querySelector('.popover-head-right #modify-info-toggle')?.className ?? ''`), 'info-btn');
+    await page.eval(`window.__t.click('#modify-info-toggle')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.modifyInfoExpanded, 'true');
+    assert.match(route.modifyInfo, /Clicks the oldest golden\/wrath cookie with any outcome/);
+    assert.match(route.modifyInfo, /With "Spawned in-route\?" checked, starting cookies are ignored/);
+    assert.equal(route.modifyTooltips, 0);
     await saveScreenshot('03-modify.png');
+    await saveScreenshot('03b-modify-info.png');
+    await page.eval(`window.__t.click('#modify-info-toggle')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.modifyInfo, null);
+    assert.equal(route.modifyInfoExpanded, 'false');
 
     // Add non-cast bubbles before an existing cast, keeping it last.
     await page.eval('window.__t.selectCell(0)');
@@ -827,12 +1270,14 @@ async function run() {
     assert.deepEqual(
       route.rows[0].chips.map((chip) => chip.text),
       [
-        "Change season to Valentine's Day",
-        'Change towers to 12',
-        'Change auras to Supreme Intellect + Reality Bending',
-        'Cast Force the Hand of Fate → Click Frenzy',
+        "1. Change season to Valentine's Day",
+        '2. Change towers to 21 (auto) 23 / 23',
+        '3. Change auras to Supreme Intellect + Reality Bending',
+        '4. Cast Force the Hand of Fate 2 / 23 → Click Frenzy',
       ],
     );
+    assert.equal(route.rows[0].chips[1].state, '23 / 23');
+    assert.equal(route.rows[0].chips[2].state, null);
     assert.equal(route.addBubbles.find((bubble) => bubble.type === 'cast').disabled, true);
     await page.eval(`document.querySelector('h1').click()`);
 
@@ -846,9 +1291,9 @@ async function run() {
     assert.deepEqual(
       route.rows[0].chips.map((chip) => chip.text),
       [
-        'Change towers to 12',
-        'Change auras to Supreme Intellect + Reality Bending',
-        'Cast Force the Hand of Fate → Lucky',
+        '1. Change towers to 21 (auto) 23 / 23',
+        '2. Change auras to Supreme Intellect + Reality Bending',
+        '3. Cast Force the Hand of Fate 2 / 23 → Lucky',
       ],
     );
 
@@ -868,9 +1313,9 @@ async function run() {
     assert.deepEqual(
       route.rows[0].chips.map((chip) => chip.text),
       [
-        'Change towers to 12',
-        'Change auras to Supreme Intellect + Reality Bending',
-        'Cast Force the Hand of Fate → Lucky',
+        '1. Change towers to 21 (auto) 23 / 23',
+        '2. Change auras to Supreme Intellect + Reality Bending',
+        '3. Cast Force the Hand of Fate 2 / 23 → Lucky',
       ],
     );
 
@@ -881,9 +1326,9 @@ async function run() {
     assert.deepEqual(
       route.rows[0].chips.map((chip) => chip.text),
       [
-        'Change auras to Supreme Intellect + Reality Bending',
-        'Change towers to 12',
-        'Cast Force the Hand of Fate → Lucky',
+        '1. Change auras to Supreme Intellect + Reality Bending',
+        '2. Change towers to 21 (auto) 23 / 23',
+        '3. Cast Force the Hand of Fate 2 / 23 → Lucky',
       ],
     );
     await page.eval(`window.__t.armTool('swap-right')`);
@@ -892,9 +1337,9 @@ async function run() {
     assert.deepEqual(
       route.rows[0].chips.map((chip) => chip.text),
       [
-        'Change towers to 12',
-        'Change auras to Supreme Intellect + Reality Bending',
-        'Cast Force the Hand of Fate → Lucky',
+        '1. Change towers to 21 (auto) 23 / 23',
+        '2. Change auras to Supreme Intellect + Reality Bending',
+        '3. Cast Force the Hand of Fate 2 / 23 → Lucky',
       ],
     );
 
@@ -911,6 +1356,117 @@ async function run() {
     await page.eval(`window.__t.click('#route-toolbar-close')`);
     route = await page.eval('window.__t.route()');
     assert.equal(route.toolbarOpen, false);
+  });
+
+  await step('change-towers defaults to Auto; legacy imports normalize to manual', async () => {
+    await page.eval('window.__t.clearRoute()');
+    await page.eval('window.__t.clearCookies()');
+    await setStart({ cast: '4', metamax: '21' });
+    await setExpected();
+
+    await page.eval(`window.__t.addAction('change-towers')`);
+    await page.eval('window.__t.clickChip(1)');
+    let route = await page.eval('window.__t.route()');
+    assert.equal(route.editorHeading, 'Action 1 parameters');
+    assert.deepEqual(route.editorFields, ['amountMagic', 'amount', 'auto']);
+    const autoEditor = await page.eval(`({
+      autoId: document.getElementById('modify-action-auto')?.id ?? null,
+      autoField: document.getElementById('modify-action-auto')?.dataset.actionField ?? null,
+      autoChecked: document.getElementById('modify-action-auto')?.checked ?? null,
+      autoLabel: document.getElementById('modify-action-auto')?.labels?.[0]?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+      leftId: document.getElementById('modify-action-towers-magic')?.id ?? null,
+      leftField: document.getElementById('modify-action-towers-magic')?.dataset.actionField ?? null,
+      leftValue: document.getElementById('modify-action-towers-magic')?.value ?? null,
+      leftDisabled: document.getElementById('modify-action-towers-magic')?.disabled ?? null,
+      leftLabel: document.getElementById('modify-action-towers-magic')?.labels?.[0]?.textContent?.trim() ?? null,
+      rightId: document.getElementById('modify-action-towers')?.id ?? null,
+      rightField: document.getElementById('modify-action-towers')?.dataset.actionField ?? null,
+      rightValue: document.getElementById('modify-action-towers')?.value ?? null,
+      rightDisabled: document.getElementById('modify-action-towers')?.disabled ?? null,
+      rightLabel: document.getElementById('modify-action-towers')?.labels?.[0]?.textContent?.trim() ?? null,
+    })`);
+    assert.equal(autoEditor.autoId, 'modify-action-auto');
+    assert.equal(autoEditor.autoField, 'auto');
+    assert.equal(autoEditor.autoChecked, true);
+    assert.equal(autoEditor.autoLabel, 'Auto');
+    assert.equal(autoEditor.leftId, 'modify-action-towers-magic');
+    assert.equal(autoEditor.leftField, 'amountMagic');
+    assert.equal(autoEditor.leftValue, '23');
+    assert.equal(autoEditor.leftDisabled, true);
+    assert.equal(autoEditor.leftLabel, 'New max magic');
+    assert.equal(autoEditor.rightId, 'modify-action-towers');
+    assert.equal(autoEditor.rightField, 'amount');
+    assert.equal(autoEditor.rightValue, '21');
+    assert.equal(autoEditor.rightDisabled, true);
+    assert.equal(autoEditor.rightLabel, 'Max magic / Tower count');
+
+    // Unchecking Auto enables the split inputs and keeps the current values.
+    await page.eval(`window.__t.setCheckbox('#modify-action-auto', false)`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(await page.eval(`document.getElementById('modify-action-auto')?.checked ?? null`), false);
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers')?.disabled ?? null`), false);
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers-magic')?.disabled ?? null`), false);
+    assert.equal(route.rows[0].chips[0].main, '1. Change towers to 21');
+    assert.equal(route.rows[0].chips[0].state, '23 / 23');
+
+    // Manual edits keep the split input pair in sync; change-towers always
+    // shows its resulting state chip even when magic does not change.
+    await page.eval(`window.__t.setActionField(1, 'amount', '12')`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips[0].text, '1. Change towers to 12 17 / 17');
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers-magic')?.value ?? null`), '17');
+
+    // Re-checking Auto recomputes and disables the split inputs again.
+    await page.eval(`window.__t.setCheckbox('#modify-action-auto', true)`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips[0].text, '1. Change towers to 21 (auto) 23 / 23');
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers-magic')?.value ?? null`), '23');
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers')?.value ?? null`), '21');
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers')?.disabled ?? null`), true);
+    await saveScreenshot('05c-tower-editor.png');
+
+    // A legacy change-towers action without an auto flag imports as manual.
+    const legacySnapshot = {
+      version: 2,
+      start: {
+        seed: 'abcde',
+        startingCastCount: '4',
+        towerLevel: '1',
+        metamax: '21',
+        initialTowerCount: '',
+        initialMagic: '',
+        expectedCf: '0',
+        expectedBs: '0',
+        expectedEf: '0',
+        diBuff: 'none',
+        otherActiveBuffs: false,
+        dragonflightActive: false,
+        startingCookies: [],
+      },
+      rows: [[{ type: 'change-towers', amount: 12 }]],
+      checked: false,
+      assumptionsOpen: false,
+    };
+    const legacyCode = `GRC2.${Buffer.from(JSON.stringify(legacySnapshot)).toString('base64url')}`;
+    await page.eval(`window.__t.click('[data-click="import-code"]')`);
+    await page.waitFor(`!!document.querySelector('dialog[data-role="transfer-dialog"] #import-code-input')`);
+    await page.eval(`(() => {
+      const el = document.getElementById('import-code-input');
+      el.value = ${JSON.stringify(legacyCode)};
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    await page.eval(`window.__t.click('[data-dialog-action="import"]')`);
+    await page.waitFor(`!document.querySelector('dialog[data-role="transfer-dialog"]')`);
+    await page.eval('window.__t.clickChip(1)');
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips[0].text, '1. Change towers to 12 17 / 17');
+    assert.equal(await page.eval(`document.getElementById('modify-action-auto')?.checked ?? null`), false);
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers')?.disabled ?? null`), false);
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers-magic')?.disabled ?? null`), false);
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers')?.value ?? null`), '12');
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers-magic')?.value ?? null`), '17');
+    await page.eval(`document.getElementById('route-toolbar-close')?.click()`);
   });
 
   await step('unreachable rows are advisory; Check route fails while actions sit below a missing cast', async () => {
@@ -992,19 +1548,29 @@ async function run() {
     };
 
     assert.equal(await typeInto('#start-cast-count', '', ['1', '2', '0']), '120');
-    assert.equal(await typeInto('#expected-cf', '', ['1', '2']), '12');
+    assert.equal(await typeInto('#expected-bs', '', ['1', '2']), '12');
     assert.equal(await typeInto('#start-seed', '', ['a', 'b', 'c']), 'abc');
 
-    // The tower-count input in the Modify tooltip also keeps its caret while
-    // the route table and action chip refresh live underneath it.
+    // The tower-count input in the Modify editor also keeps its caret while
+    // the route table and action chip refresh live underneath it. Auto must
+    // be unchecked first: while Auto is on the split inputs are disabled and
+    // ignore typing.
     await setStart({ seed: 'abcde', cast: '5', metamax: '21' });
     await page.eval(`window.__t.addAction('change-towers')`);
     await page.eval('window.__t.clickChip(1)');
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers')?.disabled ?? null`), true);
+    await page.eval(`window.__t.setCheckbox('#modify-action-auto', false)`);
+    assert.equal(await page.eval(`document.getElementById('modify-action-towers')?.disabled ?? null`), false);
     assert.equal(await typeInto('#modify-action-towers', '', ['1', '2']), '12');
     const route = await page.eval('window.__t.route()');
     assert.match(route.rows[0].chips[0].text, /Change towers to 12/);
+    assert.equal(route.rows[0].chips[0].state, '17 / 17');
     assert.ok(route.panel);
     assert.ok(route.editor);
+    // Blur the dirty input before replacing the DOM; a real click on Close
+    // would do the same, and this avoids a native change event firing while
+    // the original DOM is being torn down.
+    await page.eval(`document.activeElement?.blur()`);
     await page.eval(`window.__t.click('#route-toolbar-close')`);
     await setStart();
     await setExpected();
@@ -1023,10 +1589,30 @@ async function run() {
     assert.equal(r.title, 'Route is valid');
     assert.equal(r.problems.length, 0);
     assert.equal(r.steps.length, 2);
-    assert.equal(r.stats['Magic / max'], '0 / 23');
-    assert.match(r.stats['All-time casts'], /^6 \(started at 5\)$/);
+    assert.equal(r.stats['Final magic / max'], '0 / 23');
+    assertRemovedStats(r);
+    // Casts take one frame by default; clicking a cookie is instant.
+    assert.equal(r.stats['Frame'], '1 (0.03s)');
+    assert.equal(r.steps[0][2], '0 → 1');
+    assert.equal(r.steps[1][2], '1');
+    // Different values use arrows; unchanged cells show a single value.
+    assert.deepEqual(r.steps[0].slice(3), ['23 → 0', '23', '21', '5 → 6', '0 → 1', '0']);
+    assert.deepEqual(r.steps[1].slice(3), ['0', '23', '21', '6', '1 → 0', '0']);
     assert.match(r.fullText, /Click golden cookie: Click Frenzy/);
-    assert.deepEqual(r.buffRows[0], ['Click Frenzy (CF)', '1', '1', '✓']);
+    assert.deepEqual(r.buffRows[0], ['Click Frenzy (CF)', 'YES', 'YES', '✓']);
+    // The old useful-buffs-gained section is absent.
+    assert.doesNotMatch(r.resultText, /Useful buffs gained/);
+    assert.equal(await page.eval(`document.querySelectorAll('.useful-event, .useful-event-list').length`), 0);
+    // Final onscreen/pending boxes are omitted when empty.
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (0)'), false);
+    assert.equal(Object.hasOwn(r.stats, 'Pending GFD resolves (0)'), false);
+    // Trace chips use frame/row wording and the right-side state summary.
+    assert.ok(r.frameChips.every((text) => /^frame \d+$/.test(text)), `frame chips: ${JSON.stringify(r.frameChips)}`);
+    assert.ok(r.traceActionChips.includes('row 1') && r.traceActionChips.includes('row 2'));
+    assert.ok(r.traceStates.includes('0 / 23, 1GC, 0 pending'), JSON.stringify(r.traceStates));
+    assert.ok(r.traceStates.includes('0 / 23, 0GCs, 0 pending'), JSON.stringify(r.traceStates));
+    assert.equal(r.traceStatesLast, true);
+    assert.ok(r.detailsOpen.every((d) => d.open === false), JSON.stringify(r.detailsOpen));
     assert.equal(await page.eval(`document.activeElement?.id ?? null`), 'result-heading');
 
     // Check route leaves a selected cell and its sticky toolbar open.
@@ -1045,10 +1631,10 @@ async function run() {
     assert.equal(r.title, 'Useful buffs do not match the expectation');
     assert.equal(r.problems.length, 1);
     assert.equal(r.problemChips, 0);
-    assert.deepEqual(r.buffRows[0], ['Click Frenzy (CF)', '0', '1', '✗']);
+    assert.deepEqual(r.buffRows[0], ['Click Frenzy (CF)', 'NO', 'YES', '✗']);
     assert.deepEqual(r.buffRows[1], ['Building Special (BS)', '1', '0', '✗']);
     assert.deepEqual(r.buffRows[3], ['Total', '1', '1', '✓']);
-    assert.match(r.resultText, /Actually gained: CF 1/);
+    assert.match(r.resultText, /Actually gained: CF YES, BS 0, EF NO/);
     await saveScreenshot('04-failing-mismatch.png');
     await page.eval(`window.__t.click('#route-toolbar-close')`);
   });
@@ -1064,50 +1650,100 @@ async function run() {
     await page.eval('window.__t.check()');
     const r = await page.eval('window.__t.result()');
     assert.equal(r.badge, 'WORKING');
-    assert.equal(r.buffRows[0][2], '1');
-    assert.ok(r.useful.some((text) => /Click Frenzy/.test(text) && /starting cookie/.test(text)));
+    assert.equal(r.stats['Frame'], '0 (0s)');
+    assert.equal(r.stats['Final magic / max'], '17 / 17');
+    assert.equal(r.buffRows[0][2], 'YES');
     assert.match(r.stats['Active buffs (no expiry tracking)'], /Click Frenzy/);
     assert.match(r.fullText, /Click golden cookie: Click Frenzy/);
+    // The trace identifies the clicked cookie as a starting cookie.
+    assert.match(r.fullText, /Clicked Starting golden cookie #1 — Click Frenzy/);
+    assert.match(r.fullText, /\(golden cookie; starting\)/);
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (0)'), false);
+    assert.doesNotMatch(r.resultText, /Useful buffs gained/);
     await page.eval('window.__t.clearCookies()');
     await page.eval(`window.__t.click('#route-toolbar-close')`);
   });
 
-  await step('examples load into the planner; problem links focus action chips', async () => {
-    // Loading an example closes any open cell tools and replaces the route.
-    await page.eval('window.__t.selectCell(0)');
-    await page.eval('window.__t.openAdd()');
-    await page.eval(`window.__t.setSelect('#example-select', 'gfd-offset')`);
+  await step('spawned in-route click filter excludes starting cookies', async () => {
+    await page.eval('window.__t.clearRoute()');
+    await page.eval('window.__t.clearCookies()');
+    await setStart({ cast: '0', metamax: '12' });
+    await setExpected('1', '0', '0');
+    await page.eval(`window.__t.addCookie('golden')`);
+    await page.eval(`window.__t.setSelect('#cookie-0-outcome', 'click frenzy')`);
+    await page.eval(`window.__t.addAction('click-onscreen')`);
+
+    // Default click editor: only Outcome + spawned-in-route checkbox, no old
+    // Cookie/Which one selectors.
     let route = await page.eval('window.__t.route()');
-    assert.equal(route.toolbarOpen, false);
-    assert.equal(route.rowCount, 3);
-    assert.equal(route.chips.length, 6);
+    assert.equal(route.rows[0].chips[0].main, '1. Click cookie');
+    assert.equal(route.rows[0].chips[0].outcome, 'Click Frenzy');
+    await page.eval('window.__t.clickChip(1)');
+    route = await page.eval('window.__t.route()');
+    assert.deepEqual(route.editorFields, ['outcomeFilter', 'spawnedOnly']);
+    assert.equal(route.editorFields.includes('cookieType'), false);
+    assert.equal(route.editorFields.includes('order'), false);
+    assert.equal(route.modifyTooltips, 0);
+    const spawnedBox = await page.eval(`({
+      id: document.getElementById('modify-action-spawned-only')?.id ?? null,
+      field: document.getElementById('modify-action-spawned-only')?.dataset.actionField ?? null,
+      checked: document.getElementById('modify-action-spawned-only')?.checked ?? null,
+      label: document.getElementById('modify-action-spawned-only')?.labels?.[0]?.textContent?.replace(/\\s+/g, ' ').trim() ?? null,
+    })`);
+    assert.equal(spawnedBox.id, 'modify-action-spawned-only');
+    assert.equal(spawnedBox.field, 'spawnedOnly');
+    assert.equal(spawnedBox.checked, false);
+    assert.equal(spawnedBox.label, 'Spawned in-route?');
 
+    // With the filter on, the starting cookie is ignored even though the
+    // unrestricted click would succeed.
+    await page.eval(`window.__t.setCheckbox('#modify-action-spawned-only', true)`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(await page.eval(`document.getElementById('modify-action-spawned-only')?.checked ?? null`), true);
+    assert.equal(route.rows[0].chips[0].main, '1. Click spawned cookie');
+    assert.equal(route.rows[0].chips[0].outcome, 'No matching cookie');
+    assert.equal(route.rows[0].chips[0].problem, true);
+    await page.eval('window.__t.check()');
     let r = await page.eval('window.__t.result()');
-    assert.equal(r.badge, 'WORKING');
-    assert.equal(r.title, 'Route is valid');
-    assert.equal(r.problems.length, 0);
-    assert.equal(r.steps.length, 6);
-    assert.equal(r.useful.length, 2);
-    assert.deepEqual(r.buffRows[1], ['Building Special (BS)', '2', '2', '✓']);
-    assert.equal(r.stats['Frame'], 'f30');
-    assert.equal(r.stats['Magic / max'], '14.05 / 69');
-    assert.match(r.stats['All-time casts'], /^25 \(started at 23\)$/);
-    assert.match(r.fullText, /GFD resolve: Force the Hand of Fate/);
-    const caption = await page.eval(`document.getElementById('example-caption')?.textContent ?? ''`);
-    assert.match(caption, /GFD offset/);
-    const assumptionsText = await page.eval(`document.querySelector('.assumptions')?.textContent ?? ''`);
-    assert.match(assumptionsText, /backfire floor of 50%/);
-    assert.match(assumptionsText, /GFD resolutions happen after/);
-    const trace = r.detailsOpen.find((d) => d.summary.startsWith('Simulation trace'));
-    assert.ok(trace && trace.open === false, JSON.stringify(r.detailsOpen));
-    const actionSummary = r.detailsOpen.find((d) => d.summary.startsWith('Action summary'));
-    assert.ok(actionSummary && actionSummary.open === true);
-    await saveScreenshot('05-working-example.png');
+    assert.equal(r.badge, 'FAILING');
+    assert.match(r.problems[0].message, /Cannot click onscreen cookie: no cookie matches/);
+    assert.match(r.problems[0].message, /spawned in this route only/);
+    assert.match(r.problems[0].message, /Starting golden cookie/);
+    assert.equal(r.buffRows[0][2], 'NO');
+    // The starting cookie is still onscreen, so the box is shown.
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (1)'), true);
+    assert.match(r.stats['Onscreen cookies (1)'], /Starting golden cookie/);
 
-    // The failing example exposes the cast failure, the unreachable row, the
-    // click failure, and the expected-buff mismatch.
-    await page.eval(`window.__t.setSelect('#example-select', 'insufficient-magic')`);
+    // Unchecking the filter lets the same action click the starting cookie.
+    await page.eval('window.__t.clickChip(1)');
+    await page.eval(`window.__t.setCheckbox('#modify-action-spawned-only', false)`);
+    route = await page.eval('window.__t.route()');
+    assert.equal(route.rows[0].chips[0].main, '1. Click cookie');
+    assert.equal(route.rows[0].chips[0].outcome, 'Click Frenzy');
+    assert.equal(route.rows[0].chips[0].problem, false);
+    await page.eval('window.__t.check()');
     r = await page.eval('window.__t.result()');
+    assert.equal(r.badge, 'WORKING');
+    assert.equal(r.buffRows[0][2], 'YES');
+    assert.match(r.fullText, /Clicked Starting golden cookie #1 — Click Frenzy/);
+    assert.match(r.fullText, /\(golden cookie; starting\)/);
+    assert.equal(Object.hasOwn(r.stats, 'Onscreen cookies (0)'), false);
+    assert.equal(r.problems.length, 0);
+    await page.eval(`window.__t.click('#route-toolbar-close')`);
+    await page.eval('window.__t.clearCookies()');
+  });
+
+  await step('failing route reports problems and problem links focus action chips', async () => {
+    // Insufficient magic: the FtHoF cast fails, the click sits in an unreachable
+    // row, and the expected CF is not met. Details stay collapsed by default.
+    await page.eval('window.__t.clearRoute()');
+    await page.eval('window.__t.clearCookies()');
+    await setStart({ seed: 'abcde', cast: '5', metamax: '12' });
+    await setExpected('1', '0', '0');
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('click-onscreen')`);
+    await page.eval('window.__t.check()');
+    const r = await page.eval('window.__t.result()');
     assert.equal(r.badge, 'FAILING');
     assert.equal(r.title, 'Route cannot be completed as stated');
     assert.equal(r.problems.length, 4);
@@ -1118,34 +1754,46 @@ async function run() {
     assert.match(r.problems[3].message, /Useful buffs do not match expectation/);
     assert.equal(r.problemChips, 2);
     assert.equal(r.steps.length, 2);
-    route = await page.eval('window.__t.route()');
+    // Even a rejected cast consumes its one frame.
+    assert.equal(r.stats['Frame'], '1 (0.03s)');
+    assertRemovedStats(r);
+    assert.equal(r.steps[0][2], '0 → 1');
+    const route = await page.eval('window.__t.route()');
     assert.equal(route.rows[1].unreached, true);
+    // Both the action summary and the trace are collapsed even on failure.
     const failingTrace = r.detailsOpen.find((d) => d.summary.startsWith('Simulation trace'));
-    assert.ok(failingTrace && failingTrace.open === true, 'trace should be open on failure');
+    const failingSteps = r.detailsOpen.find((d) => d.summary.startsWith('Action summary'));
+    assert.ok(failingTrace && failingTrace.open === false, 'trace should be collapsed by default');
+    assert.ok(failingSteps && failingSteps.open === false, 'action summary should be collapsed by default');
+    assert.ok(r.detailsOpen.every((d) => d.open === false), JSON.stringify(r.detailsOpen));
+    assert.equal(await page.eval(`document.querySelectorAll('.subdetails[open]').length`), 0);
     assert.ok(r.resultText.includes('Problem') || r.resultText.includes('Action 1'));
-    await saveScreenshot('06-failing-example.png');
+    await saveScreenshot('06-failing-route.png');
+
+    // The collapsed sections still expand on demand.
+    const expanded = await page.eval(`(() => {
+      const details = [...document.querySelectorAll('.subdetails')];
+      const trace = details.find((d) => d.querySelector('summary')?.textContent?.startsWith('Simulation trace'));
+      const steps = details.find((d) => d.querySelector('summary')?.textContent?.startsWith('Action summary'));
+      trace.querySelector('summary').click();
+      steps.querySelector('summary').click();
+      return { trace: trace.open, steps: steps.open };
+    })()`);
+    assert.deepEqual(expanded, { trace: true, steps: true });
 
     // Problem links jump to and focus the corresponding action chip.
     await page.eval(`document.querySelector('.problem-link[data-index="1"]').click()`);
     assert.equal(await page.eval(`document.activeElement?.id ?? null`), 'action-1');
-
-    // Every shipped example still loads and reaches its documented verdict.
-    const ids = await page.eval(`[...document.querySelectorAll('#example-select option')].map(o => o.value).filter(Boolean)`);
-    assert.equal(ids.length, 10);
-    for (const id of ids) {
-      await page.eval(`window.__t.setSelect('#example-select', ${JSON.stringify(id)})`);
-      const result = await page.eval('window.__t.result()');
-      assert.ok(result.badge === 'WORKING' || result.badge === 'FAILING', `${id}: ${result.badge}`);
-      if (id === 'insufficient-magic' || id === 'mismatch' || id === 'refill-limit') {
-        assert.equal(result.badge, 'FAILING', id);
-      } else {
-        assert.equal(result.badge, 'WORKING', id);
-      }
-    }
   });
 
   await step('GRC2 export/import restores rows and results; old GRC1 codes are rejected', async () => {
-    await page.eval(`window.__t.setSelect('#example-select', 'gfd-offset')`);
+    await page.eval('window.__t.clearRoute()');
+    await setStart({ seed: 'abcde', cast: '5', metamax: '21' });
+    await setExpected('1', '0', '0');
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('click-onscreen')`);
+    await page.eval('window.__t.check()');
+    await page.eval(`window.__t.click('#route-toolbar-close')`);
     const beforeSnap = await page.eval('window.__t.snapshot()');
     const beforeResult = await page.eval('window.__t.result()');
     assert.equal(beforeResult.badge, 'WORKING');
@@ -1174,7 +1822,7 @@ async function run() {
     // Replace the state and open tools, then import the exported code.
     await page.eval('window.__t.clearRoute()');
     await page.eval(`window.__t.setValue('#start-seed', 'zzzzz')`);
-    await page.eval(`window.__t.setValue('#expected-cf', '3')`);
+    await page.eval(`window.__t.setCheckbox('#expected-cf', true)`);
     await page.eval('window.__t.selectCell(0)');
     await page.eval('window.__t.openAdd()');
     assert.equal(await page.eval(`!!document.querySelector('.route-toolbar')`), true);
@@ -1219,7 +1867,11 @@ async function run() {
   });
 
   await step('mobile layout with the sticky toolbar and popover stays overflow-free', async () => {
-    await page.eval(`window.__t.setSelect('#example-select', 'gfd-offset')`);
+    await page.eval('window.__t.clearRoute()');
+    await setStart({ seed: 'abcde', cast: '5', metamax: '21' });
+    await setExpected('1', '0', '0');
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('click-onscreen')`);
     await page.send('Emulation.setDeviceMetricsOverride', {
       width: 390,
       height: 844,
@@ -1231,9 +1883,21 @@ async function run() {
     assert.equal(await page.eval(`getComputedStyle(document.querySelector('.route-toolbar')).position`), 'fixed');
     let narrow = await page.eval(`(() => {
       const de = document.documentElement;
+      const clipped = (el) => {
+        let parent = el.parentElement;
+        while (parent) {
+          const style = getComputedStyle(parent);
+          if (['hidden', 'auto', 'scroll', 'clip'].includes(style.overflowX)) {
+            const pr = parent.getBoundingClientRect();
+            if (pr.right <= window.innerWidth + 1 && pr.left >= -1) return true;
+          }
+          parent = parent.parentElement;
+        }
+        return false;
+      };
       const wide = [...document.querySelectorAll('*')].filter((el) => {
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.right > window.innerWidth + 1 && !el.closest('.table-scroll');
+        return r.width > 0 && r.right > window.innerWidth + 1 && !clipped(el);
       }).map((el) => el.tagName + '.' + String(el.className || '').slice(0, 30));
       return { overflow: de.scrollWidth > window.innerWidth + 1, scrollWidth: de.scrollWidth, innerWidth: window.innerWidth, wide: wide.slice(0, 8) };
     })()`);
@@ -1253,9 +1917,21 @@ async function run() {
     await page.eval(`window.__t.setSelect('#cookie-1-outcome', 'blood frenzy')`);
     narrow = await page.eval(`(() => {
       const de = document.documentElement;
+      const clipped = (el) => {
+        let parent = el.parentElement;
+        while (parent) {
+          const style = getComputedStyle(parent);
+          if (['hidden', 'auto', 'scroll', 'clip'].includes(style.overflowX)) {
+            const pr = parent.getBoundingClientRect();
+            if (pr.right <= window.innerWidth + 1 && pr.left >= -1) return true;
+          }
+          parent = parent.parentElement;
+        }
+        return false;
+      };
       const wide = [...document.querySelectorAll('*')].filter((el) => {
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.right > window.innerWidth + 1 && !el.closest('.table-scroll');
+        return r.width > 0 && r.right > window.innerWidth + 1 && !clipped(el);
       }).map((el) => el.tagName + '.' + String(el.className || '').slice(0, 30));
       return { overflow: de.scrollWidth > window.innerWidth + 1, scrollWidth: de.scrollWidth, innerWidth: window.innerWidth, wide: wide.slice(0, 8) };
     })()`);
@@ -1269,7 +1945,11 @@ async function run() {
   });
 
   await step('accessibility basics and clean console', async () => {
-    await page.eval(`window.__t.setSelect('#example-select', 'dualcast')`);
+    await page.eval('window.__t.clearRoute()');
+    await setStart({ seed: 'abcde', cast: '5', metamax: '21' });
+    await setExpected('0', '0', '0');
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('click-onscreen')`);
     // Keyboard activation on a right cell selects it and opens the toolbar.
     await page.eval(`(() => {
       const cell = document.querySelector('.route-cell');
@@ -1289,11 +1969,14 @@ async function run() {
     assert.deepEqual(s.uncheckedLabels, []);
     const aria = await page.eval(`(() => {
       const cells = [...document.querySelectorAll('.route-cell')];
-      const chips = [...document.querySelectorAll('.route-chip')];
+      const chips = [...document.querySelectorAll('.route-chip:not(.start-chip)')];
+      const startChip = document.querySelector('.route-chip.start-chip');
       return {
         cellsLabelled: cells.every((cell) => (cell.getAttribute('aria-label') ?? '').length > 0),
         cellsTabbed: cells.every((cell) => cell.getAttribute('tabindex') === '0'),
         chipsLabelled: chips.every((chip) => (chip.getAttribute('aria-label') ?? '').length > 0),
+        startChipStatic: !!startChip && startChip.tagName === 'SPAN' && !startChip.hasAttribute('data-click'),
+        startChipNamed: /Start/.test(startChip?.textContent ?? ''),
         toolbarLabelled: ['route-toolbar-close', 'route-toolbar-delete', 'route-toolbar-swap-left', 'route-toolbar-swap-right'].every((id) => {
           const el = document.getElementById(id);
           return !!el && (el.getAttribute('aria-label') ?? '').length > 0;
@@ -1303,17 +1986,19 @@ async function run() {
     assert.equal(aria.cellsLabelled, true);
     assert.equal(aria.cellsTabbed, true);
     assert.equal(aria.chipsLabelled, true);
+    assert.equal(aria.startChipStatic, true);
+    assert.equal(aria.startChipNamed, true);
     assert.equal(aria.toolbarLabelled, true);
     assert.deepEqual(consoleProblems, [], `console problems: ${JSON.stringify(consoleProblems)}`);
   });
 
-  await step('state, route, result and assumptions survive reload; toolbar does not reopen', async () => {
-    await page.eval(`window.__t.setSelect('#example-select', 'gfd-offset')`);
-    await page.eval(`document.querySelector('.assumptions > summary').click()`);
-    await page.waitFor(`(() => {
-      try { return JSON.parse(localStorage.getItem('grimoire-route-checker:state'))?.assumptionsOpen === true; }
-      catch { return false; }
-    })()`);
+  await step('state, route and result survive reload; toolbar does not reopen', async () => {
+    await page.eval('window.__t.clearRoute()');
+    await setStart({ seed: 'abcde', cast: '5', metamax: '21' });
+    await setExpected('1', '0', '0');
+    await page.eval(`window.__t.addAction('cast')`);
+    await page.eval(`window.__t.addAction('click-onscreen')`);
+    await page.eval('window.__t.check()');
     await page.eval('window.__t.selectCell(0)');
     await page.eval('window.__t.openAdd()');
     assert.equal((await page.eval('window.__t.route()')).toolbarOpen, true);
@@ -1323,49 +2008,45 @@ async function run() {
     await waitForAfterReload(`document.querySelectorAll('.route-row').length === 3 && !!document.querySelector('.status-badge')`);
     await injectHelpers();
     const restored = await page.eval('window.__t.snapshot()');
-    assert.equal(restored.seed, 'apkqs');
+    assert.equal(restored.seed, 'abcde');
     assert.equal(restored.rowCount, 3);
-    assert.equal(restored.routeChips, 6);
+    assert.equal(restored.routeChips, 3);
     assert.equal(restored.placeholder, false);
     assert.equal(restored.toolbarOpen, false);
-    assert.equal(restored.example, 'gfd-offset');
     assert.equal(await page.eval(`document.querySelector('.status-badge')?.textContent ?? null`), 'WORKING');
-    assert.equal(await page.eval(`document.querySelector('.assumptions')?.open ?? null`), true);
+    assert.equal(await page.eval(`!!document.querySelector('.assumptions')`), false);
     assert.equal((await page.eval('window.__t.route()')).selectedCellId, null);
 
     // Edit an action parameter, add a route action, and edit the start state
     // without checking. The result disappears and the selections are active
     // until reload.
-    await page.eval(`window.__t.setActionField(1, 'auras', 'none')`);
+    await page.eval(`window.__t.setActionField(1, 'spell', 'cbg')`);
     await page.eval(`window.__t.addAction('refill-magic')`);
     await page.eval(`window.__t.setValue('#start-seed', 'persisted-seed')`);
     let editedRoute = await page.eval('window.__t.route()');
     let edited = await page.eval('window.__t.snapshot()');
     assert.equal(edited.seed, 'persisted-seed');
-    assert.equal(edited.rowCount, 4);
-    assert.equal(edited.routeChips, 7);
-    assert.equal(edited.example, '');
+    assert.equal(edited.rowCount, 3);
+    assert.equal(edited.routeChips, 4);
     assert.equal(edited.placeholder, true);
     assert.equal(edited.toolbarOpen, true);
     assert.equal(await page.eval(`!!document.querySelector('.status-badge')`), false);
-    assert.match(editedRoute.rows[0].chips[0].text, /No aura/);
+    assert.match(editedRoute.rows[0].chips[0].text, /Cast Conjure Baked Goods/);
 
     await page.send('Page.reload');
     await waitForAfterReload(`document.readyState === 'complete' && !!document.querySelector('.app-shell')`);
-    await waitForAfterReload(`document.getElementById('start-seed')?.value === 'persisted-seed' && document.querySelectorAll('.route-row').length === 4`);
+    await waitForAfterReload(`document.getElementById('start-seed')?.value === 'persisted-seed' && document.querySelectorAll('.route-row').length === 3`);
     await injectHelpers();
     const restoredEdit = await page.eval('window.__t.snapshot()');
     const restoredRoute = await page.eval('window.__t.route()');
     assert.equal(restoredEdit.seed, 'persisted-seed');
-    assert.equal(restoredEdit.rowCount, 4);
-    assert.equal(restoredEdit.routeChips, 7);
-    assert.equal(restoredEdit.example, '');
+    assert.equal(restoredEdit.rowCount, 3);
+    assert.equal(restoredEdit.routeChips, 4);
     assert.equal(restoredEdit.placeholder, true);
     assert.equal(restoredEdit.toolbarOpen, false);
     assert.equal(restoredRoute.selectedCellId, null);
     assert.equal(await page.eval(`!!document.querySelector('.status-badge')`), false);
-    assert.equal(await page.eval(`document.querySelector('.assumptions')?.open ?? null`), true);
-    assert.match(restoredRoute.rows[0].chips[0].text, /No aura/);
+    assert.match(restoredRoute.rows[0].chips[0].text, /Cast Conjure Baked Goods/);
     assert.deepEqual(consoleProblems, [], `console problems: ${JSON.stringify(consoleProblems)}`);
   });
 

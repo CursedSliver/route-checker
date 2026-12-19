@@ -233,6 +233,26 @@ export const OUTCOME_LABELS: Readonly<Record<CookieOutcome, string>> = {
   other: 'Other (no useful buff)',
 };
 
+/**
+ * Compact outcome shorthands used by the route table's cast-column summary.
+ * These mirror the abbreviations used by the community FtHoF guides.
+ */
+export const OUTCOME_SHORT: Readonly<Record<CookieOutcome, string>> = {
+  'click frenzy': 'CF',
+  'building special': 'BS',
+  'blood frenzy': 'EF',
+  frenzy: 'F',
+  lucky: 'L',
+  'cookie storm': 'CS',
+  'cookie storm drop': 'CSD',
+  blab: 'BLAB',
+  'free sugar lump': 'SWEET',
+  clot: 'CLOT',
+  ruin: 'RUIN',
+  'cursed finger': 'CUF',
+  other: 'OTHER',
+};
+
 /** True for outcomes that grant one of the three useful buffs (CF, BS, EF). */
 export function outcomeUsefulKind(
   outcome: CookieOutcome,

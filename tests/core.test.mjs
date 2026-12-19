@@ -6,21 +6,27 @@ import {
   EXAMPLES,
   SPELLS,
   SPELL_ORDER,
+  actionLabel,
+  autoTowerCountForMagic,
+  clickFilterLabel,
   computeMagicM,
   drawFtHoFOutcome,
   failChanceAt,
+  formatStandardForm,
   gfdEligiblePool,
   gfdInnerCost,
   gfdInnerFailChance,
   gfdSelfCost,
   getFailChance,
   getSpellCost,
+  outcomeShort,
   randomDraws,
   refillMagicFrame,
   seededRandom,
   seededRandomForCast,
   simulateRoute,
   spellCostAt,
+  towerCountForMagicM,
 } from '../dist/core/index.js';
 
 // ---------------------------------------------------------------------------
@@ -349,12 +355,16 @@ test('GFD selection examples: zqvqx, qyhjm, abcde', () => {
 
 test('GFD inner cast uses resolve-time cast count, so GFD offset can hit the next row', () => {
   // apkqs row 23 and 24 both choose FtHoF; both resolves read row 25 and produce Building Special.
+  // Each default cast consumes one frame, so the GFDs are cast at frames 0 and 1
+  // and come due at frames 30 and 31. The first resolve action now resolves
+  // strictly the oldest GFD, so a second resolve action is needed for GFD #2.
   const r = simulateRoute(
     baseConfig({ seed: 'apkqs', startingCastCount: 23, metamax: 212, expected: { cf: 0, bs: 2, ef: 0 } }),
     [
       { type: 'change-auras', auras: 'si_rb' },
       { type: 'cast', spell: 'gfd' },
       { type: 'cast', spell: 'gfd' },
+      { type: 'gfd-resolve' },
       { type: 'gfd-resolve' },
       clickGoldenBS(),
       clickGoldenBS(),
@@ -364,8 +374,10 @@ test('GFD inner cast uses resolve-time cast count, so GFD offset can hit the nex
   assert.deepEqual(r.actual, { cf: 0, bs: 2, ef: 0 });
   const resolved = r.events.filter((e) => e.kind === 'gfd-resolve' && e.title.startsWith('GFD resolve:'));
   assert.equal(resolved.length, 2);
+  assert.match(resolved[0].title, /GFD #1.*due frame 30/);
+  assert.match(resolved[1].title, /GFD #2.*due frame 31/);
   assert.equal(r.finalState.spellsCastTotal, 25);
-  assert.equal(r.finalState.frame, 30);
+  assert.equal(r.finalState.frame, 31);
 });
 
 test('GFD selection charges self-cost and locks the half-cost at cast time', () => {
@@ -403,7 +415,10 @@ test('GFD eligibility edge: magic 6/17 SI+RB gives an empty pool and a failed GF
   assert.equal(r.status, 'FAILING');
   assert.equal(r.problems.length, 1);
   assert.match(r.problems[0].message, /no eligible spells/i);
-  assert.equal(r.finalState.magic, 6);
+  // The failed cast still consumed its one default frame, so magic regenerated
+  // from 6 to just over 6; no magic was spent and no cast count was added.
+  assert.ok(r.finalState.magic > 6 && r.finalState.magic < 6.01, `magic ${r.finalState.magic}`);
+  assert.equal(r.finalState.frame, 1);
   assert.equal(r.finalState.spellsCastTotal, 0);
   assert.equal(r.finalState.pendingGfds.length, 0);
 });
@@ -559,9 +574,10 @@ test('GFD skip clears pending resolves without refunding; cast count and cost re
   );
   assert.equal(r.status, 'WORKING');
   assert.equal(r.finalState.spellsCastTotal, 1);
-  assert.equal(r.finalState.magic, 14);
+  // 17 - 3 (GFD) = 14, then the cast's one frame regenerates a little magic.
+  assert.ok(r.finalState.magic > 14 && r.finalState.magic < 14.01, `magic ${r.finalState.magic}`);
   assert.equal(r.finalState.pendingGfds.length, 0);
-  assert.equal(r.finalState.frame, 0);
+  assert.equal(r.finalState.frame, 1);
   assert.ok(r.events.some((e) => /Cleared 1 pending GFD resolve/i.test(e.detail ?? '')));
 });
 
@@ -668,7 +684,8 @@ test('explicit GFD resolve after an auto-resolution explains that the GFD alread
 test('multiple pending GFDs with different due frames resolve oldest-first; skip clears only the rest', () => {
   // qyhjm: cast GFD at frame 0 (due 30, picks FtHoF, locked 8.5), advance to
   // frame 5 with a tower change 12->13 (magicM 17->18), cast a second GFD at
-  // frame 5 (due 35, picks FtHoF, locked 9). Resolve the oldest at frame 30,
+  // frame 5 (due 35, picks FtHoF, locked 9). Each GFD cast consumes one frame,
+  // so the resolve action starts at frame 6. Resolve the oldest at frame 30,
   // then skip the second before its frame-35 due.
   const route = [
     { type: 'change-auras', auras: 'si_rb' },
@@ -697,7 +714,8 @@ test('multiple pending GFDs with different due frames resolve oldest-first; skip
   assert.equal(r.finalState.onscreen.length, 1);
   assert.equal(r.finalState.onscreen[0].outcome, 'lucky');
   assert.equal(r.steps[3].frameStart, 5);
-  assert.equal(r.steps[4].frameStart, 5);
+  assert.equal(r.steps[3].frameEnd, 6);
+  assert.equal(r.steps[4].frameStart, 6);
   assert.equal(r.steps[4].frameEnd, 30);
   assert.equal(r.steps[4].pendingBefore, 2);
   assert.equal(r.steps[4].pendingAfter, 1);
@@ -705,6 +723,96 @@ test('multiple pending GFDs with different due frames resolve oldest-first; skip
   assert.equal(r.steps[5].pendingBefore, 1);
   assert.equal(r.steps[5].pendingAfter, 0);
   assert.ok(r.steps[5].notes.some((n) => /Cleared 1 pending GFD resolve.*GFD #2.*due frame 35/.test(n)));
+});
+
+test('GFD resolve resolves strictly the oldest due GFD and leaves same-frame GFDs pending', () => {
+  // apkqs, cast count 23, 212 towers SI+RB. Both GFDs pick FtHoF and are cast
+  // at frame 0 with zeroFrames:true, so both come due at frame 30. A single
+  // gfd-resolve action resolves only GFD #1; GFD #2 remains pending.
+  const r = simulateRoute(
+    baseConfig({ seed: 'apkqs', startingCastCount: 23, metamax: 212, expected: { cf: 0, bs: 1, ef: 0 } }),
+    [
+      { type: 'change-auras', auras: 'si_rb' },
+      { type: 'cast', spell: 'gfd', zeroFrames: true },
+      { type: 'cast', spell: 'gfd', zeroFrames: true },
+      { type: 'gfd-resolve' },
+      clickGoldenBS(),
+    ],
+  );
+  assert.equal(r.status, 'WORKING');
+  assert.deepEqual(r.actual, { cf: 0, bs: 1, ef: 0 });
+  assert.equal(r.finalState.frame, 30);
+  assert.equal(r.finalState.spellsCastTotal, 25);
+  assert.equal(r.steps[3].pendingBefore, 2);
+  assert.equal(r.steps[3].pendingAfter, 1);
+  const resolved = r.events.filter((e) => e.kind === 'gfd-resolve' && e.title.startsWith('GFD resolve:'));
+  assert.equal(resolved.length, 1);
+  assert.match(resolved[0].title, /GFD #1/);
+  assert.ok(r.events.some((e) => /1 other GFD resolve due in this frame left pending/.test(e.title)));
+  assert.equal(r.finalState.pendingGfds.length, 1);
+  assert.equal(r.finalState.pendingGfds[0].seq, 2);
+  assert.equal(r.finalState.pendingGfds[0].dueFrame, 30);
+  assert.equal(r.finalState.onscreen.length, 0);
+});
+
+test('time advancement auto-resolves every GFD due in the same frame', () => {
+  // Same setup, but a wait action advances to frame 30. Automatic resolution
+  // at that tick resolves all GFDs due then, unlike an explicit gfd-resolve.
+  const r = simulateRoute(
+    baseConfig({ seed: 'apkqs', startingCastCount: 23, metamax: 212, expected: { cf: 0, bs: 2, ef: 0 } }),
+    [
+      { type: 'change-auras', auras: 'si_rb' },
+      { type: 'cast', spell: 'gfd', zeroFrames: true },
+      { type: 'cast', spell: 'gfd', zeroFrames: true },
+      { type: 'wait', frames: 30 },
+      clickGoldenBS(),
+      clickGoldenBS(),
+    ],
+  );
+  assert.equal(r.status, 'WORKING');
+  assert.deepEqual(r.actual, { cf: 0, bs: 2, ef: 0 });
+  assert.equal(r.finalState.frame, 30);
+  assert.equal(r.finalState.spellsCastTotal, 25);
+  assert.equal(r.finalState.pendingGfds.length, 0);
+  assert.equal(r.finalState.onscreen.length, 0);
+  const resolved = r.events.filter((e) => e.kind === 'gfd-resolve' && e.title.startsWith('GFD resolve:'));
+  assert.equal(resolved.length, 2);
+  assert.match(resolved[0].title, /GFD #1/);
+  assert.match(resolved[1].title, /GFD #2/);
+});
+
+test('wait advances an explicit frame count and validates whole numbers >= 0', () => {
+  const waited = simulateRoute(
+    baseConfig({ seed: 'abcde', metamax: 12, initialMagic: 0, expected: { cf: 0, bs: 0, ef: 0 } }),
+    [{ type: 'wait', frames: 5 }],
+  );
+  assert.equal(waited.status, 'WORKING');
+  assert.equal(waited.finalState.frame, 5);
+  assert.equal(waited.steps[0].frameStart, 0);
+  assert.equal(waited.steps[0].frameEnd, 5);
+  assert.equal(waited.steps[0].label, 'Wait 5 frames');
+  assert.ok(waited.finalState.magic > 0 && waited.finalState.magic < 0.001, `magic ${waited.finalState.magic}`);
+
+  const zero = simulateRoute(
+    baseConfig({ seed: 'abcde', metamax: 12, initialMagic: 0, expected: { cf: 0, bs: 0, ef: 0 } }),
+    [{ type: 'wait', frames: 0 }],
+  );
+  assert.equal(zero.status, 'WORKING');
+  assert.equal(zero.finalState.frame, 0);
+  assert.equal(zero.finalState.magic, 0);
+  assert.equal(zero.steps[0].label, 'Wait 0 frames');
+
+  const invalidActions = [{ type: 'wait', frames: -1 }, { type: 'wait', frames: 1.5 }, { type: 'wait', frames: Number.NaN }, { type: 'wait' }];
+  for (const action of invalidActions) {
+    const bad = simulateRoute(baseConfig(), [action]);
+    assert.equal(bad.status, 'FAILING', JSON.stringify(action));
+    assert.equal(bad.finalState.frame, 0);
+    assert.equal(bad.problems.length, 1);
+    assert.equal(bad.problems[0].actionIndex, 1);
+    assert.match(bad.problems[0].message, /Wait frame count/);
+  }
+  assert.equal(actionLabel({ type: 'wait', frames: 1 }), 'Wait 1 frame');
+  assert.equal(actionLabel({ type: 'wait', frames: 2 }), 'Wait 2 frames');
 });
 
 test('click filters can target an exact spawned non-useful outcome in the middle of the onscreen list', () => {
@@ -728,7 +836,9 @@ test('click filters can target an exact spawned non-useful outcome in the middle
   assert.ok(exact.finalState.activeBuffs.includes('Frenzy'));
   assert.equal(exact.finalState.onscreen.length, 1);
   assert.equal(exact.finalState.onscreen[0].outcome, 'other'); // starting cookie still there
-  assert.equal(exact.finalState.magic, 2); // 100 - 70 (FtHoF) - 28 (ST)
+  // 100 - 70 (FtHoF) - 28 (ST) = 2, plus one frame of regen after each cast.
+  assert.ok(exact.finalState.magic > 2 && exact.finalState.magic < 2.01, `magic ${exact.finalState.magic}`);
+  assert.equal(exact.finalState.frame, 2); // FtHoF cast -> frame 1, ST cast -> frame 2
   assert.equal(exact.finalState.spellsCastTotal, 5); // row 3 -> 4, ST -> 5
   assert.match(exact.steps[1].notes.join(' '), /FtHoF golden cookie — Frenzy/);
 
@@ -787,7 +897,8 @@ test('clicking a spawned non-useful buff cookie (Frenzy) activates the buff so S
   assert.equal(r.finalState.onscreen.length, 0);
   assert.ok(r.finalState.activeBuffs.includes('Frenzy'));
   assert.equal(r.finalState.spellsCastTotal, 5);
-  assert.equal(r.finalState.magic, 2); // 100 - 70 - 28
+  // 100 - 70 (FtHoF) - 28 (ST) = 2, plus one frame of regen after each cast.
+  assert.ok(r.finalState.magic > 2 && r.finalState.magic < 2.01, `magic ${r.finalState.magic}`);
   assert.ok(r.steps[1].notes.some((n) => /No useful buff gained/.test(n)));
   assert.ok(r.steps[1].notes.some((n) => /Active buff "Frenzy" is now active/.test(n)));
   assert.ok(r.steps[2].notes.some((n) => /succeeded: stretched active buffs/.test(n)));
@@ -818,7 +929,8 @@ test('direct SE success is a free skip; SE backfire costs magic and increments c
   const towers = 530; // magicM 100, SE cost 95, full magic 100
   const success = simulateRoute(baseConfig({ seed: 'abcde', metamax: towers }), [{ type: 'cast', spell: 'se' }]);
   assert.equal(success.finalState.spellsCastTotal, 0);
-  assert.equal(success.finalState.magic, 100);
+  assert.equal(success.finalState.magic, 100); // already at max; one frame changes nothing
+  assert.equal(success.finalState.frame, 1);
   assert.ok(success.steps[0].notes.some((n) => /SE success free skip/.test(n)));
 
   const backfire = simulateRoute(
@@ -827,7 +939,9 @@ test('direct SE success is a free skip; SE backfire costs magic and increments c
   );
   // Row 7 roll 0.885967 >= 0.85 -> backfire.
   assert.equal(backfire.finalState.spellsCastTotal, 8);
-  assert.equal(backfire.finalState.magic, 5);
+  // 100 - 95 (SE) = 5, then the cast's one frame regenerates slightly.
+  assert.ok(backfire.finalState.magic > 5 && backfire.finalState.magic < 5.01, `magic ${backfire.finalState.magic}`);
+  assert.equal(backfire.finalState.frame, 1);
   assert.ok(backfire.steps[0].notes.some((n) => /backfire/.test(n)));
 });
 
@@ -835,7 +949,8 @@ test('direct ST fizzles with no active buffs, but resolves with any active buff'
   const towers = 530; // magicM 100, ST cost 28
   const none = simulateRoute(baseConfig({ seed: 'abcde', metamax: towers }), [{ type: 'cast', spell: 'st' }]);
   assert.equal(none.finalState.spellsCastTotal, 0);
-  assert.equal(none.finalState.magic, 100);
+  assert.equal(none.finalState.magic, 100); // at max; one frame changes nothing
+  assert.equal(none.finalState.frame, 1);
 
   for (const buffStart of [
     { otherActiveBuffs: true },
@@ -850,7 +965,11 @@ test('direct ST fizzles with no active buffs, but resolves with any active buff'
     const r = simulateRoute(baseConfig({ seed: 'abcde', metamax: towers, expected: { cf: 0, bs: 0, ef: 0 }, ...buffStart }), route);
     const stStep = r.steps[r.steps.length - 1];
     assert.equal(stStep.castCountAfter, 1, `ST should cast with ${JSON.stringify(buffStart)}`);
-    assert.equal(r.finalState.magic, 72, `ST cost with ${JSON.stringify(buffStart)}`);
+    // 100 - 28 (ST) = 72, then the cast's one frame regenerates slightly.
+    assert.ok(
+      r.finalState.magic > 72 && r.finalState.magic < 72.01,
+      `ST cost with ${JSON.stringify(buffStart)}: magic ${r.finalState.magic}`,
+    );
   }
 });
 
@@ -862,7 +981,8 @@ test('CBG failure applies Clot (active buff); HC/SCP apply their buffs', () => {
   );
   assert.equal(cbg.finalState.spellsCastTotal, 8);
   assert.ok(cbg.finalState.activeBuffs.includes('Clot'));
-  assert.equal(cbg.finalState.magic, 58); // 100 - floor(2 + 0.4*100) = 100 - 42
+  // 100 - floor(2 + 0.4*100) = 100 - 42 = 58, plus one cast frame of regen.
+  assert.ok(cbg.finalState.magic > 58 && cbg.finalState.magic < 58.01, `magic ${cbg.finalState.magic}`);
 
   const hcSuccess = simulateRoute(baseConfig({ seed: 'abcde', metamax: 530 }), [{ type: 'cast', spell: 'hc' }]);
   assert.ok(hcSuccess.finalState.activeBuffs.includes("Haggler's luck"));
@@ -907,7 +1027,8 @@ test('DI sets Magic adept on success and removes Magic inept; failure sets Magic
   );
   assert.equal(success.finalState.spellsCastTotal, 1);
   assert.deepEqual(success.finalState.activeBuffs, ['Magic adept']);
-  assert.equal(success.finalState.magic, 75);
+  // 100 - 25 (DI) = 75, then the cast's one frame regenerates slightly.
+  assert.ok(success.finalState.magic > 75 && success.finalState.magic < 75.01, `magic ${success.finalState.magic}`);
 
   // Row 2 roll 0.837193. With Magic adept, fail chance = 0.015 -> success (threshold 0.985).
   // To test failure, use inept starting? Starting with adept -> fail chance 0.015 -> succeeds.
@@ -918,7 +1039,7 @@ test('DI sets Magic adept on success and removes Magic inept; failure sets Magic
   ]);
   assert.equal(fail.finalState.spellsCastTotal, 8);
   assert.deepEqual(fail.finalState.activeBuffs, ['Magic inept']);
-  assert.equal(fail.finalState.magic, 75);
+  assert.ok(fail.finalState.magic > 75 && fail.finalState.magic < 75.01, `magic ${fail.finalState.magic}`);
 
   // With Magic adept active, row 7 roll 0.885967 < 0.985 -> succeeds and replaces nothing.
   const adeptRow7 = simulateRoute(
@@ -928,7 +1049,7 @@ test('DI sets Magic adept on success and removes Magic inept; failure sets Magic
   assert.deepEqual(adeptRow7.finalState.activeBuffs, ['Magic adept']);
 });
 
-test('insufficient magic on a direct cast is a route failure and does not advance state', () => {
+test('insufficient magic on a direct cast is a route failure and does not advance spell state', () => {
   const r = simulateRoute(
     baseConfig({ seed: 'abcde', startingCastCount: 5, metamax: 12, expected: { cf: 1, bs: 0, ef: 0 } }),
     [{ type: 'cast', spell: 'fthof' }],
@@ -936,6 +1057,9 @@ test('insufficient magic on a direct cast is a route failure and does not advanc
   assert.equal(r.status, 'FAILING');
   assert.equal(r.problems[0].actionIndex, 1);
   assert.match(r.problems[0].message, /requires 20 magic, but only 17 is available/);
+  // The failed cast cannot spend magic or add a cast count, but its action
+  // still consumes one frame; magic is already full so it stays at 17.
+  assert.equal(r.finalState.frame, 1);
   assert.equal(r.finalState.spellsCastTotal, 5);
   assert.equal(r.finalState.magic, 17);
   assert.equal(r.finalState.onscreen.length, 0);
@@ -952,17 +1076,20 @@ test('dualcast example: tower change waits 5 frames, clamps magic and updates ma
   const step2 = r.steps[1]; // cast
   const step3 = r.steps[2]; // change towers 212 -> 12
   const step4 = r.steps[3]; // cast at 12 towers
+  // The FtHoF cast consumes one frame: 69 - 45 = 24, then regen.
   assert.equal(step2.frameStart, 0);
-  assert.equal(step2.frameEnd, 0);
-  assert.equal(step2.magicAfter, 24);
-  assert.equal(step3.frameStart, 0);
+  assert.equal(step2.frameEnd, 1);
+  assert.ok(step2.magicAfter > 24 && step2.magicAfter < 24.01, `magic ${step2.magicAfter}`);
+  assert.equal(step3.frameStart, 1);
   assert.equal(step3.frameEnd, 5);
   assert.equal(step3.magicMBefore, 69);
   assert.equal(step3.magicMAfter, 17);
   assert.equal(step3.magicAfter, 17); // clamped from 24
   assert.equal(step4.frameStart, 5);
+  assert.equal(step4.frameEnd, 6);
   assert.equal(step4.magicBefore, 17);
-  assert.equal(step4.magicAfter, 0);
+  // 17 - 17 = 0, then the cast's one frame regenerates from empty.
+  assert.ok(step4.magicAfter > 0 && step4.magicAfter < 0.0001, `magic ${step4.magicAfter}`);
   assert.equal(step4.castCountAfter, 30);
 });
 
@@ -1033,8 +1160,93 @@ test('tower count 0 is allowed; magic max uses max(towers, 1)', () => {
   );
   assert.equal(r.status, 'WORKING');
   assert.equal(r.startSummary.initialMagicM, 5);
-  assert.equal(r.finalState.magic, 1);
+  // 5 - 4 (CBG) = 1, then the cast's one frame regenerates slightly.
+  assert.ok(r.finalState.magic > 1 && r.finalState.magic < 1.001, `magic ${r.finalState.magic}`);
+  assert.equal(r.finalState.frame, 1);
   assert.equal(r.finalState.spellsCastTotal, 1);
+});
+
+test('cast actions consume one frame by default; zeroFrames casts are instant', () => {
+  // 21 towers L1: magicM 23. CBG costs floor(2 + 0.4*23) = 11, leaving 12.
+  const normal = simulateRoute(baseConfig(), [{ type: 'cast', spell: 'cbg' }]);
+  const instant = simulateRoute(baseConfig(), [{ type: 'cast', spell: 'cbg', zeroFrames: true }]);
+  assert.equal(normal.status, 'WORKING');
+  assert.equal(instant.status, 'WORKING');
+  assert.equal(normal.finalState.spellsCastTotal, 1);
+  assert.equal(instant.finalState.spellsCastTotal, 1);
+  assert.equal(normal.finalState.frame, 1);
+  assert.equal(instant.finalState.frame, 0);
+  assert.equal(normal.steps[0].frameEnd, 1);
+  assert.equal(instant.steps[0].frameEnd, 0);
+  assert.equal(instant.finalState.magic, 12);
+  assert.ok(normal.finalState.magic > 12 && normal.finalState.magic < 12.01, `magic ${normal.finalState.magic}`);
+});
+
+test('change-towers auto ignores the stored amount and picks the lowest count that holds magic', () => {
+  // Start at 21 towers (magicM 23) with 17 magic. The auto action ignores the
+  // impossible stored amount 999 and picks 12 towers (magicM 17), then waits
+  // to the next 5-frame max-magic update.
+  const auto = simulateRoute(
+    baseConfig({
+      seed: 'abcde',
+      metamax: 21,
+      initialTowerCount: 21,
+      initialMagic: 17,
+      expected: { cf: 0, bs: 0, ef: 0 },
+    }),
+    [{ type: 'change-towers', amount: 999, auto: true }],
+  );
+  assert.equal(auto.status, 'WORKING');
+  assert.equal(auto.finalState.towerCount, 12);
+  assert.equal(auto.finalState.magicM, 17);
+  assert.equal(auto.finalState.frame, 5);
+  assert.equal(auto.steps[0].frameEnd, 5);
+  assert.ok(auto.events.some((e) => e.kind === 'tower' && /Auto tower count → 12/.test(e.title)));
+
+  // Zero magic needs only the 1-tower minimum, even when the stored amount is 13.
+  const lowest = simulateRoute(
+    baseConfig({
+      seed: 'abcde',
+      metamax: 21,
+      initialTowerCount: 21,
+      initialMagic: 0,
+      expected: { cf: 0, bs: 0, ef: 0 },
+    }),
+    [{ type: 'change-towers', amount: 13, auto: true }],
+  );
+  assert.equal(lowest.status, 'WORKING');
+  assert.equal(lowest.finalState.towerCount, 1);
+  assert.equal(lowest.finalState.magicM, 5);
+  assert.equal(lowest.finalState.frame, 5);
+});
+
+test('towerCountForMagicM inverts max magic and reports exactness, floors and caps', () => {
+  assert.deepEqual(towerCountForMagicM(17, 1), { towers: 12, magicM: 17, exact: true });
+  assert.deepEqual(towerCountForMagicM(18, 1), { towers: 13, magicM: 18, exact: true });
+  assert.deepEqual(towerCountForMagicM(19, 1), { towers: 15, magicM: 19, exact: true });
+  assert.deepEqual(towerCountForMagicM(17, 2), { towers: 5, magicM: 17, exact: true });
+  assert.deepEqual(towerCountForMagicM(17, 1, { min: 5 }), { towers: 12, magicM: 17, exact: true });
+
+  // A fractional target that falls between achievable max-magic values rounds
+  // up to the lowest achievable max magic above it.
+  assert.deepEqual(towerCountForMagicM(16.5, 1), { towers: 12, magicM: 17, exact: false });
+  assert.deepEqual(towerCountForMagicM(5.5, 1), { towers: 2, magicM: 7, exact: false });
+
+  // A target below the value for one tower uses the 1-tower (minimum) floor.
+  assert.deepEqual(towerCountForMagicM(1, 1), { towers: 1, magicM: 5, exact: false });
+  assert.deepEqual(towerCountForMagicM(1, 1, { min: 0 }), { towers: 1, magicM: 5, exact: false });
+  assert.deepEqual(towerCountForMagicM(6, 2), { towers: 1, magicM: 13, exact: false });
+
+  // A target above what the cap can reach returns the cap (metamax impossible case).
+  assert.deepEqual(towerCountForMagicM(100, 1, { cap: 12 }), { towers: 12, magicM: 17, exact: false });
+  assert.deepEqual(towerCountForMagicM(17.5, 1, { cap: 12 }), { towers: 12, magicM: 17, exact: false });
+
+  // autoTowerCountForMagic is the same lookup capped at metamax.
+  assert.equal(autoTowerCountForMagic(17, 1, 12), 12);
+  assert.equal(autoTowerCountForMagic(16.5, 1, 12), 12);
+  assert.equal(autoTowerCountForMagic(0, 1, 12), 1);
+  assert.equal(autoTowerCountForMagic(100, 1, 12), 12);
+  assert.equal(autoTowerCountForMagic(18, 1, 21), 13);
 });
 
 // ---------------------------------------------------------------------------
@@ -1128,6 +1340,64 @@ test('click selection uses type, outcome filter and oldest/newest ordering', () 
   assert.equal(newest.finalState.onscreen[0].outcome, 'click frenzy');
 });
 
+test('click filters default to any cookie type and oldest order', () => {
+  // Two matching starting cookies; the older one is wrath. Omitting both
+  // cookieType and order must match any type and pick the oldest match.
+  const r = simulateRoute(
+    baseConfig({
+      expected: { cf: 0, bs: 1, ef: 0 },
+      startingCookies: [
+        { type: 'wrath', outcome: 'building special' },
+        { type: 'golden', outcome: 'building special' },
+      ],
+    }),
+    [{ type: 'click-onscreen', outcomeFilter: 'building special' }],
+  );
+  assert.equal(r.status, 'WORKING');
+  assert.deepEqual(r.actual, { cf: 0, bs: 1, ef: 0 });
+  assert.equal(r.usefulEvents.length, 1);
+  assert.equal(r.usefulEvents[0].cookieType, 'wrath');
+  assert.equal(r.finalState.frame, 0); // clicks are instant
+  assert.equal(r.finalState.onscreen.length, 1);
+  assert.equal(r.finalState.onscreen[0].type, 'golden');
+  assert.equal(r.steps[0].label, 'Click onscreen oldest golden/wrath cookie with Building Special outcome');
+});
+
+test('spawnedOnly excludes starting cookies from click matching', () => {
+  // abcde row 3 spawns a golden Frenzy, while a starting golden CF is older.
+  // spawnedOnly must skip the starting CF and click the spawned Frenzy.
+  const config = baseConfig({
+    seed: 'abcde',
+    startingCastCount: 3,
+    metamax: 530,
+    startingCookies: [{ type: 'golden', outcome: 'click frenzy' }],
+    expected: { cf: 0, bs: 0, ef: 0 },
+  });
+  const spawnedOnly = simulateRoute(config, [
+    { type: 'cast', spell: 'fthof' },
+    { type: 'click-onscreen', cookieType: 'golden', outcomeFilter: 'any', order: 'oldest', spawnedOnly: true },
+  ]);
+  assert.equal(spawnedOnly.status, 'WORKING');
+  assert.deepEqual(spawnedOnly.actual, { cf: 0, bs: 0, ef: 0 });
+  assert.equal(spawnedOnly.usefulEvents.length, 0);
+  assert.equal(spawnedOnly.finalState.onscreen.length, 1);
+  assert.equal(spawnedOnly.finalState.onscreen[0].outcome, 'click frenzy');
+  assert.equal(spawnedOnly.finalState.onscreen[0].source, 'starting');
+  assert.ok(spawnedOnly.steps[1].notes.some((n) => /Clicked FtHoF golden cookie — Frenzy/.test(n)));
+  assert.match(spawnedOnly.steps[1].label, /\(spawned in this route only\)/);
+
+  // Without spawnedOnly, the same oldest/any filter clicks the older starting CF.
+  const withStarting = simulateRoute({ ...config, expected: { cf: 1, bs: 0, ef: 0 } }, [
+    { type: 'cast', spell: 'fthof' },
+    { type: 'click-onscreen', cookieType: 'golden', outcomeFilter: 'any', order: 'oldest' },
+  ]);
+  assert.equal(withStarting.status, 'WORKING');
+  assert.deepEqual(withStarting.actual, { cf: 1, bs: 0, ef: 0 });
+  assert.equal(withStarting.finalState.onscreen.length, 1);
+  assert.equal(withStarting.finalState.onscreen[0].outcome, 'frenzy');
+  assert.equal(withStarting.finalState.onscreen[0].source, 'fthof');
+});
+
 test('clicking a starting Other cookie gives no useful buff and no active buff; ST still fizzles', () => {
   const r = simulateRoute(
     baseConfig({
@@ -1162,7 +1432,9 @@ test('clicking a useful starting cookie creates an active buff so ST no longer f
   );
   assert.equal(r.status, 'WORKING');
   assert.equal(r.finalState.spellsCastTotal, 1);
-  assert.equal(r.finalState.magic, 72);
+  // 100 - 28 (ST) = 72, then the cast's one frame regenerates slightly.
+  assert.ok(r.finalState.magic > 72 && r.finalState.magic < 72.01, `magic ${r.finalState.magic}`);
+  assert.equal(r.finalState.frame, 1);
   assert.ok(r.finalState.activeBuffs.includes('Click Frenzy'));
 });
 
@@ -1306,7 +1578,9 @@ test('refill at full magic is a no-op that consumes no refill; a third actual re
   assert.equal(limited.problems[0].actionIndex, 8);
   assert.match(limited.problems[0].message, /both sugar-lump refills \(max 2 per route\) have already been used/);
   assert.equal(limited.finalState.refillsUsed, 2);
-  assert.equal(limited.finalState.magic, 14);
+  // The third GFD cast spent 3 and then consumed its one frame: ~14.0007.
+  assert.ok(limited.finalState.magic > 14 && limited.finalState.magic < 14.01, `magic ${limited.finalState.magic}`);
+  assert.equal(limited.finalState.frame, 3); // three casts each consumed one frame
   assert.equal(limited.finalState.pendingGfds.length, 3); // pending at end allowed
   assert.equal(limited.steps[1].magicAfter, 17); // skipped no-op kept magic at 17
 });
@@ -1318,10 +1592,13 @@ test('refill magic example uses both refills; the refill-limit example fails on 
   const w = simulateRoute(working.config, working.route);
   assert.equal(w.status, 'WORKING');
   assert.deepEqual(w.actual, { cf: 2, bs: 1, ef: 0 });
+  assert.equal(w.expectedTotal, 2); // CF presence + 1 BS
+  assert.equal(w.actualTotal, 2); // the second CF does not stack
   assert.equal(w.finalState.refillsUsed, 2);
-  assert.equal(w.finalState.magic, 38);
+  // Final FtHoF left 38 magic, then that cast consumed its one frame.
+  assert.ok(w.finalState.magic > 38 && w.finalState.magic < 38.01, `magic ${w.finalState.magic}`);
   assert.equal(w.finalState.spellsCastTotal, 16);
-  assert.equal(w.finalState.frame, 0);
+  assert.equal(w.finalState.frame, 3); // three FtHoF casts each consumed one frame
 
   const l = simulateRoute(limit.config, limit.route);
   assert.equal(l.status, 'FAILING');
@@ -1330,6 +1607,7 @@ test('refill magic example uses both refills; the refill-limit example fails on 
   assert.equal(l.problems[0].actionIndex, 10);
   assert.match(l.problems[0].message, /both sugar-lump refills/);
   assert.equal(l.finalState.refillsUsed, 2);
+  assert.equal(l.finalState.frame, 3);
 });
 
 // ---------------------------------------------------------------------------
@@ -1346,8 +1624,8 @@ test('expected useful buffs are compared per type, not just by total', () => {
   assert.deepEqual(r.actual, { cf: 1, bs: 0, ef: 0 });
   const mismatch = r.problems.find((p) => p.scope === 'result');
   assert.ok(mismatch);
-  assert.match(mismatch.message, /Expected: CF 0, BS 1, EF 0/);
-  assert.match(mismatch.message, /Actually gained: CF 1, BS 0, EF 0/);
+  assert.match(mismatch.message, /Expected: CF NO, BS 1, EF NO/);
+  assert.match(mismatch.message, /Actually gained: CF YES, BS 0, EF NO/);
 });
 
 test('all detected problems are listed with action indices', () => {
@@ -1403,7 +1681,12 @@ test('season and aura changes are instant and affect subsequent casts', () => {
     ],
   );
   assert.equal(r.status, 'WORKING');
-  assert.equal(r.finalState.frame, 0);
+  // The season change itself is instant; the cast consumes one frame.
+  assert.equal(r.steps[0].frameStart, 0);
+  assert.equal(r.steps[0].frameEnd, 0);
+  assert.equal(r.steps[1].frameStart, 0);
+  assert.equal(r.steps[1].frameEnd, 1);
+  assert.equal(r.finalState.frame, 1);
   assert.equal(r.finalState.season, 'valentines');
 });
 
@@ -1433,17 +1716,42 @@ test('starting Dragonflight removes Click Frenzy from FtHoF pools', () => {
 // Examples
 // ---------------------------------------------------------------------------
 
-test('all shipped examples produce their documented status and buff counts', () => {
-  const working = new Set(['single-fthof', 'valentine', 'gfd-fthof', 'gfd-skip', 'dualcast', 'gfd-offset', 'refill-magic']);
-  const failing = new Set(['insufficient-magic', 'mismatch', 'refill-limit']);
-  assert.equal(EXAMPLES.length, working.size + failing.size);
+test('shipped examples match their actual status and buffs under 1-frame cast semantics', () => {
+  // Most examples omit zeroFrames, so the new default applies: every cast
+  // consumes one frame. Their documented useful outcomes still hold; only
+  // frame/magic values shifted because of the extra cast frames. gfd-offset
+  // explicitly uses zeroFrames:true for its two same-frame GFD casts and gives
+  // each strict resolve its own action, preserving its documented WORKING 2 BS.
+  const expected = {
+    'single-fthof': { status: 'WORKING', actual: { cf: 1, bs: 0, ef: 0 } },
+    valentine: { status: 'WORKING', actual: { cf: 1, bs: 0, ef: 0 } },
+    'gfd-fthof': { status: 'WORKING', actual: { cf: 1, bs: 0, ef: 0 } },
+    'gfd-skip': { status: 'WORKING', actual: { cf: 0, bs: 0, ef: 0 } },
+    dualcast: { status: 'WORKING', actual: { cf: 0, bs: 2, ef: 0 } },
+    'gfd-offset': { status: 'WORKING', actual: { cf: 0, bs: 2, ef: 0 }, pendingGfds: 0 },
+    'refill-magic': { status: 'WORKING', actual: { cf: 2, bs: 1, ef: 0 } },
+    'insufficient-magic': { status: 'FAILING', actual: { cf: 0, bs: 0, ef: 0 } },
+    mismatch: { status: 'FAILING', actual: { cf: 1, bs: 0, ef: 0 } },
+    'refill-limit': { status: 'FAILING', actual: { cf: 2, bs: 1, ef: 0 } },
+  };
+  assert.equal(EXAMPLES.length, Object.keys(expected).length);
+  const presence = (useful) => ({
+    cf: useful.cf > 0 ? 1 : 0,
+    bs: useful.bs,
+    ef: useful.ef > 0 ? 1 : 0,
+  });
   for (const ex of EXAMPLES) {
+    const exp = expected[ex.id];
+    assert.ok(exp, `missing expected outcome for ${ex.id}`);
     const r = simulateRoute(ex.config, ex.route);
-    if (working.has(ex.id)) {
-      assert.equal(r.status, 'WORKING', `${ex.id}: ${JSON.stringify(r.problems)}`);
-      assert.deepEqual(r.actual, ex.config.expected, `${ex.id} actual`);
+    assert.equal(r.status, exp.status, `${ex.id}: ${JSON.stringify(r.problems)}`);
+    assert.deepEqual(r.actual, exp.actual, `${ex.id} actual`);
+    if (exp.pendingGfds !== undefined) {
+      assert.equal(r.finalState.pendingGfds.length, exp.pendingGfds, `${ex.id} pending`);
+    }
+    if (exp.status === 'WORKING') {
+      assert.deepEqual(presence(r.actual), presence(ex.config.expected), `${ex.id} documented useful buffs`);
     } else {
-      assert.equal(r.status, 'FAILING', ex.id);
       assert.ok(r.problems.length > 0, ex.id);
     }
   }
@@ -1457,6 +1765,57 @@ test('each example id is unique', () => {
 // ---------------------------------------------------------------------------
 // Misc sanity
 // ---------------------------------------------------------------------------
+
+test('outcome shorthand and standard state formatting helpers', () => {
+  const expectedShort = {
+    'click frenzy': 'CF',
+    'building special': 'BS',
+    'blood frenzy': 'EF',
+    frenzy: 'F',
+    lucky: 'L',
+    'cookie storm': 'CS',
+    'cookie storm drop': 'CSD',
+    blab: 'BLAB',
+    'free sugar lump': 'SWEET',
+    clot: 'CLOT',
+    ruin: 'RUIN',
+    'cursed finger': 'CUF',
+    other: 'OTHER',
+  };
+  for (const [outcome, short] of Object.entries(expectedShort)) {
+    assert.equal(outcomeShort(outcome), short, outcome);
+  }
+  assert.equal(formatStandardForm(17, 23), '17 / 23');
+  assert.equal(formatStandardForm(14.5, 17), '14.50 / 17');
+  assert.equal(formatStandardForm(14.004, 17), '14 / 17'); // formatMagic rounds to 2 decimals
+});
+
+test('click filter labels include defaults and spawnedOnly; cast labels ignore zeroFrames', () => {
+  assert.equal(clickFilterLabel('any', 'any', 'oldest'), 'oldest golden/wrath cookie with any outcome');
+  assert.equal(clickFilterLabel('any', 'other', 'oldest'), 'oldest golden/wrath cookie with a non-useful outcome');
+  assert.equal(
+    clickFilterLabel('golden', 'click frenzy', 'newest', true),
+    'newest golden cookie with Click Frenzy outcome (spawned in this route only)',
+  );
+  assert.equal(clickFilterLabel('wrath', 'blood frenzy', 'oldest'), 'oldest wrath cookie with Elder Frenzy outcome');
+  assert.equal(
+    clickFilterLabel('golden', 'building special', 'oldest', false),
+    'oldest golden cookie with Building Special outcome',
+  );
+
+  assert.equal(
+    actionLabel({ type: 'click-onscreen', outcomeFilter: 'any' }),
+    'Click onscreen oldest golden/wrath cookie with any outcome',
+  );
+  assert.equal(
+    actionLabel({ type: 'click-onscreen', outcomeFilter: 'click frenzy', spawnedOnly: true }),
+    'Click onscreen oldest golden/wrath cookie with Click Frenzy outcome (spawned in this route only)',
+  );
+  assert.equal(
+    actionLabel({ type: 'cast', spell: 'fthof', zeroFrames: true }),
+    'Cast Force the Hand of Fate (FtHoF)',
+  );
+});
 
 test('spell order and display names are present for all nine spells', () => {
   assert.equal(SPELL_ORDER.length, 9);

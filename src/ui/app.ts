@@ -1,23 +1,24 @@
 import {
   ASSUMPTIONS,
   AURA_OPTIONS,
-  EXAMPLES,
-  MAX_SUGAR_LUMP_REFILLS,
+  FPS,
+  GFD_POOL_ORDER,
   OUTCOME_LABELS,
   SEASON_OPTIONS,
   SPELLS,
   SPELL_ORDER,
   STARTING_OUTCOME_OPTIONS,
   auraMultSI,
+  autoTowerCountForMagic,
   computeMagicM,
   doesBackfire,
   drawFtHoFOutcome,
   formatMagic,
-  getExample,
   getFailChance,
   getSpellCost,
   seededRandomForCast,
   simulateRoute,
+  towerCountForMagicM,
   type ActionType,
   type AuraConfig,
   type ClickOrder,
@@ -35,14 +36,15 @@ import {
   type StartingCookieInput,
   type StepSummary,
   type TraceEvent,
+  type UsefulCounts,
 } from '../core/index.js';
 import {
-  USEFUL_BUFF_NAMES,
-  USEFUL_SHORT,
   actionLabel,
   auraLabel,
   clickFilterLabel,
+  formatStandardForm,
   formatUsefulCounts,
+  outcomeShort,
   seasonLabel,
 } from '../core/labels.js';
 
@@ -83,7 +85,6 @@ interface AppState {
   start: StartForm;
   rows: RowForm[];
   result: RouteResult | null;
-  selectedExample: string;
   nextActionId: number;
   nextRowId: number;
   /** The right cell currently showing the sticky tools; null closes them. */
@@ -97,6 +98,10 @@ interface AppState {
   scrollToResult: boolean;
   /** Persist the Model & assumptions disclosure across re-renders. */
   assumptionsOpen: boolean;
+  /** The last committed tower level, used to recompute split inputs. */
+  committedTowerLevel: string;
+  /** Whether the Modify popover's help box is open. */
+  modifyInfoOpen: boolean;
 }
 
 interface RowPlan {
@@ -134,6 +139,7 @@ const ACTION_TYPES: readonly { type: ActionType; label: string }[] = [
   { type: 'refill-magic', label: 'Refill magic (+100, sugar lump)' },
   { type: 'click-onscreen', label: 'Click onscreen cookie' },
   { type: 'change-towers', label: 'Change tower count' },
+  { type: 'wait', label: 'Wait frames' },
   { type: 'change-season', label: 'Change season' },
   { type: 'change-auras', label: 'Change dragon auras' },
 ];
@@ -144,15 +150,15 @@ const ACTION_TYPE_LABEL: Readonly<Record<ActionType, string>> = Object.fromEntri
 
 function defaultStart(): StartForm {
   return {
-    seed: 'abcde',
-    startingCastCount: '0',
-    towerLevel: '1',
-    metamax: '12',
+    seed: '',
+    startingCastCount: '',
+    towerLevel: '',
+    metamax: '',
     initialTowerCount: '',
     initialMagic: '',
-    expectedCf: '0',
-    expectedBs: '0',
-    expectedEf: '0',
+    expectedCf: '',
+    expectedBs: '',
+    expectedEf: '',
     diBuff: 'none',
     otherActiveBuffs: false,
     dragonflightActive: false,
@@ -163,7 +169,7 @@ function defaultStart(): StartForm {
 function defaultAction(type: ActionType): RouteAction {
   switch (type) {
     case 'cast':
-      return { type: 'cast', spell: 'fthof' };
+      return { type: 'cast', spell: 'fthof', zeroFrames: false };
     case 'gfd-resolve':
       return { type: 'gfd-resolve' };
     case 'gfd-skip':
@@ -173,12 +179,13 @@ function defaultAction(type: ActionType): RouteAction {
     case 'click-onscreen':
       return {
         type: 'click-onscreen',
-        cookieType: 'golden',
         outcomeFilter: 'any',
-        order: 'oldest',
+        spawnedOnly: false,
       };
     case 'change-towers':
-      return { type: 'change-towers', amount: 12 };
+      return { type: 'change-towers', amount: 12, auto: true };
+    case 'wait':
+      return { type: 'wait', frames: 1 };
     case 'change-season':
       return { type: 'change-season', season: 'valentines' };
     case 'change-auras':
@@ -198,7 +205,6 @@ function makeState(): AppState {
       { id: 2, actions: [] },
     ],
     result: null,
-    selectedExample: '',
     nextActionId: 1,
     nextRowId: 3,
     selectedRowId: null,
@@ -208,6 +214,8 @@ function makeState(): AppState {
     toolbarNotice: null,
     scrollToResult: false,
     assumptionsOpen: false,
+    committedTowerLevel: '1',
+    modifyInfoOpen: false,
   };
 }
 
@@ -259,14 +267,177 @@ function fieldHtml(opts: {
   id: string;
   label: string;
   control: string;
+  /** Explanatory text shown on hover instead of inline under the control. */
   hint?: string;
   className?: string;
+  fieldId?: string;
 }): string {
-  return `<div class="field ${opts.className ?? ''}">
+  const tooltip = opts.hint ? ` data-tooltip="${esc(opts.hint)}"` : '';
+  const fieldId = opts.fieldId ? ` id="${esc(opts.fieldId)}"` : '';
+  return `<div class="field ${opts.className ?? ''}"${fieldId}${tooltip}>
     <label for="${esc(opts.id)}">${esc(opts.label)}</label>
     ${opts.control}
-    ${opts.hint ? `<p class="field-hint">${opts.hint}</p>` : ''}
   </div>`;
+}
+
+/** Borderless inline checkbox (CF/EF expectations and active-buff flags). */
+function inlineCheckboxHtml(opts: {
+  id: string;
+  field: string;
+  label: string;
+  checked: boolean;
+  hint: string;
+}): string {
+  return `<label class="inline-item inline-check" data-tooltip="${esc(opts.hint)}">
+    <input type="checkbox" id="${esc(opts.id)}" data-start-field="${esc(opts.field)}" ${opts.checked ? 'checked' : ''} />
+    <span>${esc(opts.label)}</span>
+  </label>`;
+}
+
+/** Borderless inline label + control on the same line. */
+function inlineControlHtml(opts: {
+  id: string;
+  label: string;
+  control: string;
+  hint: string;
+}): string {
+  return `<div class="inline-item inline-control" data-tooltip="${esc(opts.hint)}">
+    <label for="${esc(opts.id)}">${esc(opts.label)}</label>
+    ${opts.control}
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Tooltips
+// ---------------------------------------------------------------------------
+
+let tooltipElement: HTMLElement | null = null;
+let activeTooltipTarget: HTMLElement | null = null;
+let hoveredTooltipTarget: HTMLElement | null = null;
+let shiftHeldForTooltips = false;
+
+function ensureTooltipElement(): HTMLElement {
+  if (tooltipElement && tooltipElement.isConnected) return tooltipElement;
+  const el = document.createElement('div');
+  el.id = 'app-tooltip';
+  el.className = 'app-tooltip';
+  el.setAttribute('role', 'tooltip');
+  el.hidden = true;
+  document.body.appendChild(el);
+  tooltipElement = el;
+  return el;
+}
+
+function hideTooltip(): void {
+  activeTooltipTarget = null;
+  if (tooltipElement) tooltipElement.hidden = true;
+}
+
+function positionTooltip(target: HTMLElement): void {
+  const tip = ensureTooltipElement();
+  const gap = 8;
+  const viewportPadding = 10;
+  const targetRect = target.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  let left = targetRect.left;
+  if (left + tipRect.width > window.innerWidth - viewportPadding) {
+    left = window.innerWidth - viewportPadding - tipRect.width;
+  }
+  left = Math.max(viewportPadding, left);
+  let top = targetRect.bottom + gap;
+  if (top + tipRect.height > window.innerHeight - viewportPadding) {
+    const above = targetRect.top - gap - tipRect.height;
+    top = above >= viewportPadding ? above : Math.max(viewportPadding, window.innerHeight - viewportPadding - tipRect.height);
+  }
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function showTooltip(target: HTMLElement): void {
+  if (shiftHeldForTooltips) return;
+  const html = target.getAttribute('data-tooltip');
+  if (!html) return;
+  const tip = ensureTooltipElement();
+  tip.innerHTML = html;
+  tip.hidden = false;
+  activeTooltipTarget = target;
+  positionTooltip(target);
+}
+
+function refreshTooltipContent(): void {
+  if (!activeTooltipTarget || shiftHeldForTooltips) return;
+  if (!activeTooltipTarget.isConnected) {
+    hideTooltip();
+    return;
+  }
+  const html = activeTooltipTarget.getAttribute('data-tooltip');
+  if (!html) {
+    hideTooltip();
+    return;
+  }
+  const tip = ensureTooltipElement();
+  tip.innerHTML = html;
+  tip.hidden = false;
+  positionTooltip(activeTooltipTarget);
+}
+
+function tooltipTargetFrom(node: EventTarget | null): HTMLElement | null {
+  return node instanceof Element ? node.closest<HTMLElement>('[data-tooltip]') : null;
+}
+
+function initTooltips(): void {
+  ensureTooltipElement();
+  document.addEventListener('pointerover', (event) => {
+    const target = tooltipTargetFrom(event.target);
+    if (!target) return;
+    hoveredTooltipTarget = target;
+    showTooltip(target);
+  });
+  document.addEventListener('pointerout', (event) => {
+    const target = tooltipTargetFrom(event.target);
+    if (!target) return;
+    const related = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (related && target.contains(related)) return;
+    if (hoveredTooltipTarget === target) hoveredTooltipTarget = null;
+    if (activeTooltipTarget === target) hideTooltip();
+  });
+  document.addEventListener('pointerdown', () => hideTooltip(), true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Shift') return;
+    shiftHeldForTooltips = true;
+    hideTooltip();
+  });
+  document.addEventListener('keyup', (event) => {
+    if (event.key !== 'Shift') return;
+    shiftHeldForTooltips = false;
+    if (hoveredTooltipTarget?.isConnected) showTooltip(hoveredTooltipTarget);
+  });
+  window.addEventListener('blur', () => {
+    shiftHeldForTooltips = false;
+    hoveredTooltipTarget = null;
+    hideTooltip();
+  });
+  const reposition = (): void => {
+    if (activeTooltipTarget) positionTooltip(activeTooltipTarget);
+  };
+  window.addEventListener('scroll', reposition, true);
+  window.addEventListener('resize', reposition);
+}
+
+// ---------------------------------------------------------------------------
+// Useful buff display helpers
+// ---------------------------------------------------------------------------
+
+function usefulYesNo(count: number): string {
+  return count > 0 ? 'YES' : 'NO';
+}
+
+function usefulValue(key: 'cf' | 'bs' | 'ef', count: number): string {
+  return key === 'bs' ? String(count) : usefulYesNo(count);
+}
+
+function usefulConclusion(counts: UsefulCounts): string {
+  return `CF ${usefulYesNo(counts.cf)} · BS ${counts.bs} · EF ${usefulYesNo(counts.ef)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,9 +453,9 @@ function buildStartConfig(start: StartForm): StartConfig {
     initialTowerCount: numOrNull(start.initialTowerCount),
     initialMagic: numOrNull(start.initialMagic),
     expected: {
-      cf: expectedNum(start.expectedCf),
+      cf: expectedNum(start.expectedCf) > 0 ? 1 : 0,
       bs: expectedNum(start.expectedBs),
-      ef: expectedNum(start.expectedEf),
+      ef: expectedNum(start.expectedEf) > 0 ? 1 : 0,
     },
     diBuff: start.diBuff,
     otherActiveBuffs: start.otherActiveBuffs,
@@ -293,32 +464,32 @@ function buildStartConfig(start: StartForm): StartConfig {
   };
 }
 
-function configToStartForm(config: StartConfig): StartForm {
-  return {
-    seed: config.seed,
-    startingCastCount: String(config.startingCastCount),
-    towerLevel: String(config.towerLevel),
-    metamax: String(config.metamax),
-    initialTowerCount:
-      config.initialTowerCount === null || config.initialTowerCount === undefined
-        ? ''
-        : String(config.initialTowerCount),
-    initialMagic:
-      config.initialMagic === null || config.initialMagic === undefined
-        ? ''
-        : String(config.initialMagic),
-    expectedCf: String(config.expected.cf),
-    expectedBs: String(config.expected.bs),
-    expectedEf: String(config.expected.ef),
-    diBuff: config.diBuff,
-    otherActiveBuffs: config.otherActiveBuffs,
-    dragonflightActive: config.dragonflightActive,
-    startingCookies: config.startingCookies.map((c) => ({ ...c })),
-  };
+function startTowerLevel(): number {
+  return numOrNaN(state.start.towerLevel);
 }
 
-function routeActions(): RouteAction[] {
-  return state.rows.flatMap((row) => row.actions.map((a) => cloneAction(a.action)));
+function startMetamax(): number {
+  return numOrNaN(state.start.metamax);
+}
+
+/** Effective initial tower count (blank means metamax). */
+function startInitialTowers(): number {
+  const raw = state.start.initialTowerCount.trim();
+  return raw === '' ? startMetamax() : Number(raw);
+}
+
+function magicMText(towers: number, level: number): string {
+  if (!Number.isInteger(towers) || towers < 0) return '';
+  if (!Number.isInteger(level) || level < 1) return '';
+  return String(computeMagicM(towers, level));
+}
+
+function metamaxMagicText(): string {
+  return magicMText(startMetamax(), startTowerLevel());
+}
+
+function initialTowersMagicText(): string {
+  return magicMText(startInitialTowers(), startTowerLevel());
 }
 
 function createRowForm(): RowForm {
@@ -346,22 +517,6 @@ function findActionById(
   return null;
 }
 
-/**
- * Turn flat route actions (examples) into rows. A cast ends its row because a
- * cast increments the all-time cast count and must be the row's last action.
- */
-function rowsFromFlatActions(actions: readonly RouteAction[]): RowForm[] {
-  const groups: RouteAction[][] = [[]];
-  for (const action of actions) {
-    groups[groups.length - 1]!.push(cloneAction(action));
-    if (action.type === 'cast') groups.push([]);
-  }
-  while (groups.length < 2) groups.push([]);
-  return groups.map((group) => ({
-    id: state.nextRowId++,
-    actions: group.map((action) => ({ id: state.nextActionId++, action })),
-  }));
-}
 
 /**
  * Simulate the row plan. The prefix state before each row gives its cast count,
@@ -462,15 +617,37 @@ interface ExpectedSummary {
 }
 
 function expectedSummary(start: StartForm): ExpectedSummary {
-  const raw = [start.expectedCf, start.expectedBs, start.expectedEf];
-  const values = raw.map(expectedNum);
-  const valid = raw.every((value, i) => {
-    if (value.trim() === '') return true;
-    return Number.isInteger(values[i]) && values[i]! >= 0;
-  });
-  if (!valid) return { text: 'invalid expected counts', total: 0, valid: false };
-  const total = values.reduce((sum, n) => sum + (Number.isFinite(n) && n > 0 ? n : 0), 0);
+  const rawBs = start.expectedBs;
+  const bs = expectedNum(rawBs);
+  const bsValid = rawBs.trim() === '' || (Number.isInteger(bs) && bs >= 0);
+  if (!bsValid) return { text: 'invalid expected counts', total: 0, valid: false };
+  const cf = expectedNum(start.expectedCf) > 0 ? 1 : 0;
+  const ef = expectedNum(start.expectedEf) > 0 ? 1 : 0;
+  const total = cf + (Number.isFinite(bs) && bs > 0 ? bs : 0) + ef;
   return { text: `${total} total`, total, valid: true };
+}
+
+const INITIAL_MAGIC_FIELD_HINT =
+  'Leave blank to start at full magic. Fractions are allowed (magic regenerates in fractions).';
+
+function initialMagicTooltip(start: StartForm): string {
+  return `${INITIAL_MAGIC_FIELD_HINT}<br><br>${magicHintText(start)}`;
+}
+
+function metamaxDefault(metamax: number): string {
+  return Number.isInteger(metamax) && metamax >= 1 ? String(metamax) : 'metamax';
+}
+
+function initialTowersHint(metamax: number): string {
+  return `Leave the tower side blank to start at metamax (${metamaxDefault(metamax)}). The left side is this count's max magic; the right side is the tower count. Requesting a max magic above the metamax clamps to the metamax.`;
+}
+
+function towersPlaceholder(_metamax: number): string {
+  return 'tower count';
+}
+
+function magicFieldPlaceholder(_magicM: number | null): string {
+  return 'magic';
 }
 
 function magicHintText(start: StartForm): string {
@@ -493,9 +670,9 @@ function magicHintText(start: StartForm): string {
   const parts: string[] = [
     `Initial towers ${initTower} at level ${level} → max magic <strong>${magicM}</strong>.`,
   ];
-  if (initTowerRaw === '') parts.push('Initial tower count defaults to metamax.');
+  if (initTowerRaw === '') parts.push('Initial towers default to metamax.');
   if (Number.isInteger(metamax) && metamax >= 1 && initTower > metamax) {
-    parts.push('<span class="warn-text">Initial tower count exceeds metamax.</span>');
+    parts.push('<span class="warn-text">Initial towers exceed metamax.</span>');
   }
   if (Number.isInteger(metamax) && metamax < 1) {
     parts.push('<span class="warn-text">Metamax must be at least 1.</span>');
@@ -522,10 +699,19 @@ function updateStartHints(): void {
   const totalEl = document.getElementById('expected-total');
   if (totalEl) totalEl.textContent = expectedSummary(start).text;
 
-  const hintEl = document.getElementById('magic-hint');
-  if (hintEl) hintEl.innerHTML = magicHintText(start);
-
   const metamax = numOrNaN(start.metamax);
+  const towersField = document.getElementById('start-initial-towers-field');
+  if (towersField) {
+    towersField.setAttribute('data-tooltip', esc(initialTowersHint(metamax)));
+    refreshTooltipContent();
+  }
+
+  const magicField = document.getElementById('start-initial-magic-field');
+  if (magicField) {
+    magicField.setAttribute('data-tooltip', initialMagicTooltip(start));
+    refreshTooltipContent();
+  }
+
   const initTowerRaw = start.initialTowerCount.trim();
   const initTower = initTowerRaw === '' ? metamax : Number(initTowerRaw);
   const level = numOrNaN(start.towerLevel);
@@ -535,13 +721,24 @@ function updateStartHints(): void {
 
   const towerInput = document.getElementById('start-initial-towers') as HTMLInputElement | null;
   if (towerInput) {
-    towerInput.placeholder =
-      Number.isInteger(metamax) && metamax >= 1 ? String(metamax) : 'metamax';
+    towerInput.placeholder = towersPlaceholder(metamax);
   }
   const magicInput = document.getElementById('start-initial-magic') as HTMLInputElement | null;
   if (magicInput) {
-    magicInput.placeholder = magicM !== null ? `full (${magicM})` : 'full';
+    magicInput.placeholder = magicFieldPlaceholder(magicM);
   }
+
+  // Keep the other half of each split input in sync without ever overwriting
+  // the field the user is currently typing in.
+  const activeId =
+    document.activeElement instanceof HTMLElement ? document.activeElement.id : '';
+  const setIfNotActive = (id: string, value: string): void => {
+    if (activeId === id) return;
+    const input = document.getElementById(id) as HTMLInputElement | null;
+    if (input) input.value = value;
+  };
+  setIfNotActive('start-metamax-magic', metamaxMagicText());
+  setIfNotActive('start-initial-towers-magic', initialTowersMagicText());
 }
 
 // ---------------------------------------------------------------------------
@@ -561,8 +758,8 @@ function renderStartSection(): string {
   const canCompute =
     Number.isInteger(level) && level >= 1 && Number.isInteger(initTower) && initTower >= 0;
   const magicM = canCompute ? computeMagicM(initTower, level) : null;
-  const towerPlaceholder = Number.isInteger(metamax) && metamax >= 1 ? String(metamax) : 'metamax';
-  const magicPlaceholder = magicM !== null ? `full (${magicM})` : 'full';
+  const towerPlaceholder = towersPlaceholder(metamax);
+  const magicPlaceholder = magicFieldPlaceholder(magicM);
 
   const goldenCount = s.startingCookies.filter((c) => c.type === 'golden').length;
   const wrathCount = s.startingCookies.filter((c) => c.type === 'wrath').length;
@@ -576,18 +773,18 @@ function renderStartSection(): string {
         <span class="cookie-index">#${index + 1}</span>
         <label class="inline-field" for="cookie-${index}-type">
           <span>Type</span>
-          <select id="cookie-${index}-type" data-cookie-index="${index}" data-cookie-field="type" aria-label="Starting cookie ${index + 1} type">
+          <select id="cookie-${index}-type" data-cookie-index="${index}" data-cookie-field="type" data-tooltip="${esc('Type of this starting onscreen cookie: golden or wrath.')}" aria-label="Starting cookie ${index + 1} type">
             ${optionHtml('golden', 'Golden cookie', cookie.type === 'golden')}
             ${optionHtml('wrath', 'Wrath cookie', cookie.type === 'wrath')}
           </select>
         </label>
         <label class="inline-field" for="cookie-${index}-outcome">
           <span>Outcome</span>
-          <select id="cookie-${index}-outcome" data-cookie-index="${index}" data-cookie-field="outcome" aria-label="Starting cookie ${index + 1} outcome">
+          <select id="cookie-${index}-outcome" data-cookie-index="${index}" data-cookie-field="outcome" data-tooltip="${esc('Outcome of this starting cookie. Clicking a CF/BS/EF cookie counts as that useful buff.')}" aria-label="Starting cookie ${index + 1} outcome">
             ${outcomeOptions}
           </select>
         </label>
-        <button type="button" class="btn btn-small btn-ghost" data-click="remove-start-cookie" data-index="${index}" aria-label="Remove starting cookie ${index + 1}">Remove</button>
+        <button type="button" class="btn btn-small btn-ghost" data-click="remove-start-cookie" data-index="${index}" data-tooltip="${esc('Remove this starting onscreen cookie.')}" aria-label="Remove starting cookie ${index + 1}">Remove</button>
       </div>`;
     })
     .join('');
@@ -595,8 +792,7 @@ function renderStartSection(): string {
   return `<section class="panel" aria-labelledby="start-heading">
     <div class="panel-head">
       <div>
-        <h2 id="start-heading"><span class="step-num">1</span> Start state</h2>
-        <p class="hint">Routes begin at frame 0. The initial max magic is computed for the initial tower count and level; season starts as none and auras as none (use route actions to change them).</p>
+        <h2 id="start-heading" data-tooltip="${esc('Routes begin at frame 0. The initial max magic is computed for the initial tower count and level; season starts as none and auras as none (use route actions to change them).')}"><span class="step-num">1</span> Start state</h2>
       </div>
     </div>
 
@@ -604,72 +800,86 @@ function renderStartSection(): string {
       ${fieldHtml({
         id: 'start-seed',
         label: 'Seed',
-        control: `<input id="start-seed" type="text" data-start-field="seed" value="${esc(s.seed)}" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="abcde" />`,
+        control: `<input id="start-seed" type="text" data-start-field="seed" value="${esc(s.seed)}" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="seed" />`,
         hint: 'Game seed (usually 5 lowercase letters). The spell RNG is seeded with <code>seed + "/" + cast count</code>; any non-empty string is accepted.',
       })}
       ${fieldHtml({
         id: 'start-cast-count',
         label: 'Starting cast count',
-        control: `<input id="start-cast-count" type="number" min="0" step="1" data-start-field="startingCastCount" value="${esc(s.startingCastCount)}" inputmode="numeric" />`,
+        control: `<input id="start-cast-count" type="number" min="0" step="1" data-start-field="startingCastCount" value="${esc(s.startingCastCount)}" placeholder="count" inputmode="numeric" />`,
         hint: 'All-time <code>spellsCastTotal</code> before the first action — this is the count that seeds the RNG.',
       })}
       ${fieldHtml({
         id: 'start-tower-level',
         label: 'Tower level',
-        control: `<input id="start-tower-level" type="number" min="1" step="1" data-start-field="towerLevel" value="${esc(s.towerLevel)}" inputmode="numeric" />`,
+        control: `<input id="start-tower-level" type="number" min="1" step="1" data-start-field="towerLevel" value="${esc(s.towerLevel)}" placeholder="level" inputmode="numeric" />`,
         hint: 'Wizard tower level (10 is the usual maximum shown in routing tables; the formula works for any level ≥ 1).',
       })}
       ${fieldHtml({
         id: 'start-metamax',
-        label: 'Metamax tower count',
-        control: `<input id="start-metamax" type="number" min="1" step="1" data-start-field="metamax" value="${esc(s.metamax)}" inputmode="numeric" />`,
-        hint: 'Highest affordable wizard tower count. Any tower count above this fails the route.',
+        label: 'Metamax',
+        control: `<div class="split-input" role="group" aria-label="Metamax: max magic and tower count">
+          <label class="sr-only" for="start-metamax-magic">Metamax max magic</label>
+          <input id="start-metamax-magic" type="number" min="0" step="1" data-start-field="metamaxMagic" value="${esc(metamaxMagicText())}" placeholder="max magic" inputmode="numeric" aria-label="Metamax max magic" />
+          <span class="split-divider" aria-hidden="true"></span>
+          <input id="start-metamax" type="number" min="1" step="1" data-start-field="metamax" value="${esc(s.metamax)}" placeholder="tower count" inputmode="numeric" aria-label="Metamax tower count" />
+        </div>`,
+        hint: 'Highest affordable wizard tower count (right) and its max magic (left). The two sides update each other for the current tower level; requesting an unreachable max magic picks the lowest achievable max magic above it.',
       })}
       ${fieldHtml({
         id: 'start-initial-towers',
-        label: 'Initial tower count (optional)',
-        control: `<input id="start-initial-towers" type="number" min="0" step="1" data-start-field="initialTowerCount" value="${esc(s.initialTowerCount)}" placeholder="${esc(towerPlaceholder)}" inputmode="numeric" />`,
-        hint: `Leave blank to start at metamax (${esc(towerPlaceholder)}). You can also start mid-bar at a lower count.`,
+        label: 'Initial towers (optional)',
+        control: `<div class="split-input" role="group" aria-label="Initial towers: max magic and tower count">
+          <label class="sr-only" for="start-initial-towers-magic">Initial towers max magic</label>
+          <input id="start-initial-towers-magic" type="number" min="0" step="1" data-start-field="initialTowersMagic" value="${esc(initialTowersMagicText())}" placeholder="max magic" inputmode="numeric" aria-label="Initial towers max magic" />
+          <span class="split-divider" aria-hidden="true"></span>
+          <input id="start-initial-towers" type="number" min="0" step="1" data-start-field="initialTowerCount" value="${esc(s.initialTowerCount)}" placeholder="${esc(towerPlaceholder)}" inputmode="numeric" aria-label="Initial tower count" />
+        </div>`,
+        hint: initialTowersHint(metamax),
+        fieldId: 'start-initial-towers-field',
       })}
       ${fieldHtml({
         id: 'start-initial-magic',
-        label: 'Initial magic (optional)',
+        label: 'Initial magic',
         control: `<input id="start-initial-magic" type="number" min="0" step="any" data-start-field="initialMagic" value="${esc(s.initialMagic)}" placeholder="${esc(magicPlaceholder)}" inputmode="decimal" />`,
-        hint: 'Leave blank to start at full magic. Fractions are allowed (magic regenerates in fractions).',
+        hint: initialMagicTooltip(s),
+        fieldId: 'start-initial-magic-field',
       })}
     </div>
-    <p class="magic-hint" id="magic-hint">${magicHintText(s)}</p>
 
     <div class="subsection">
       <div class="subsection-head">
-        <h3>Expected useful buffs</h3>
+        <h3 data-tooltip="${esc('Only CF (Click Frenzy), BS (Building Special) and EF (Elder Frenzy) are useful buffs. CF and EF do not stack with themselves, so they are yes/no. BS stacks, so enter how many you expect. Buffs count only when actually granted by clicking a golden/wrath cookie. Pre-existing active buffs (DI, other buffs, Dragonflight) do not count; starting onscreen cookies do count when clicked.')}">Expected useful buffs</h3>
         <span class="total-chip" id="expected-total">${renderExpectedTotal(s)}</span>
       </div>
-      <p class="hint">Only CF (Click Frenzy), BS (Building Special) and EF (Elder Frenzy) are useful buffs. They count only when actually granted by clicking a golden/wrath cookie. Duplicates count. Pre-existing active buffs (DI, other buffs, Dragonflight) do not count; starting onscreen cookies do count when clicked.</p>
-      <div class="expected-grid">
-        ${fieldHtml({
+      <div class="inline-grid">
+        ${inlineCheckboxHtml({
           id: 'expected-cf',
+          field: 'expectedCf',
           label: 'CF — Click Frenzy',
-          control: `<input id="expected-cf" type="number" min="0" step="1" placeholder="0" data-start-field="expectedCf" value="${esc(s.expectedCf)}" inputmode="numeric" />`,
+          checked: expectedNum(s.expectedCf) > 0,
+          hint: 'Click Frenzy does not stack with itself, so this is a yes/no expectation (checked = expect at least one CF).',
         })}
-        ${fieldHtml({
+        ${inlineControlHtml({
           id: 'expected-bs',
           label: 'BS — Building Special',
-          control: `<input id="expected-bs" type="number" min="0" step="1" placeholder="0" data-start-field="expectedBs" value="${esc(s.expectedBs)}" inputmode="numeric" />`,
+          control: `<input id="expected-bs" type="number" min="0" step="1" placeholder="count" data-start-field="expectedBs" value="${esc(s.expectedBs)}" inputmode="numeric" />`,
+          hint: 'Building Special stacks with itself, so enter the expected number of BS buffs.',
         })}
-        ${fieldHtml({
+        ${inlineCheckboxHtml({
           id: 'expected-ef',
+          field: 'expectedEf',
           label: 'EF — Elder Frenzy',
-          control: `<input id="expected-ef" type="number" min="0" step="1" placeholder="0" data-start-field="expectedEf" value="${esc(s.expectedEf)}" inputmode="numeric" />`,
+          checked: expectedNum(s.expectedEf) > 0,
+          hint: 'Elder Frenzy does not stack with itself, so this is a yes/no expectation (checked = expect at least one EF).',
         })}
       </div>
     </div>
 
     <div class="subsection">
-      <h3>Active buffs at start</h3>
-      <p class="hint">DI buffs change spell backfire chances. The other checkboxes also affect whether Stretch Time resolves or fizzles (it refunds only with zero active buffs). Active buffs are not expiry-tracked.</p>
-      <div class="field-grid">
-        ${fieldHtml({
+      <h3 data-tooltip="${esc("DI buffs change spell backfire chances. The other checkboxes also affect whether Stretch Time resolves or fizzles (it refunds only with zero active buffs). Active buffs are not expiry-tracked.")}">Active buffs at start</h3>
+      <div class="inline-grid">
+        ${inlineControlHtml({
           id: 'start-di-buff',
           label: 'Diminish Ineptitude buff',
           control: `<select id="start-di-buff" data-start-field="diBuff">
@@ -679,39 +889,34 @@ function renderStartSection(): string {
           </select>`,
           hint: 'Relevant to spell backfire chance (all spells) and to Stretch Time (either DI buff is an active buff).',
         })}
-        <div class="field checkbox-field">
-          <label class="checkbox">
-            <input type="checkbox" id="start-other-buffs" data-start-field="otherActiveBuffs" ${s.otherActiveBuffs ? 'checked' : ''} />
-            <span>
-              <strong>Any other active buffs at start</strong>
-              <small>e.g. Frenzy, Clot, a starting CF/BS/EF buff. Makes Stretch Time non-refunding. Non-useful buffs are otherwise not named or tracked.</small>
-            </span>
-          </label>
-        </div>
-        <div class="field checkbox-field">
-          <label class="checkbox">
-            <input type="checkbox" id="start-dragonflight" data-start-field="dragonflightActive" ${s.dragonflightActive ? 'checked' : ''} />
-            <span>
-              <strong>Dragonflight buff active at start</strong>
-              <small>Removes Click Frenzy from FtHoF outcome pools and counts as an active buff for Stretch Time.</small>
-            </span>
-          </label>
-        </div>
+        ${inlineCheckboxHtml({
+          id: 'start-other-buffs',
+          field: 'otherActiveBuffs',
+          label: 'Any other active buffs at start',
+          checked: s.otherActiveBuffs,
+          hint: 'e.g. Frenzy, Clot, a starting CF/BS/EF buff. Makes Stretch Time non-refunding. Non-useful buffs are otherwise not named or tracked.',
+        })}
+        ${inlineCheckboxHtml({
+          id: 'start-dragonflight',
+          field: 'dragonflightActive',
+          label: 'Dragonflight buff active at start',
+          checked: s.dragonflightActive,
+          hint: 'Removes Click Frenzy from FtHoF outcome pools and counts as an active buff for Stretch Time.',
+        })}
       </div>
     </div>
 
     <div class="subsection">
       <div class="subsection-head">
-        <h3>Onscreen cookies at start</h3>
+        <h3 data-tooltip="${esc('Each onscreen golden or wrath cookie adds +15% to Force the Hand of Fate\'s backfire chance. Specify each cookie\'s type and outcome: clicking a starting CF/BS/EF cookie counts as that useful buff. A starting "Other" cookie gives no useful buff and no active buff (unlike a spawned Frenzy/Cookie Storm/Clot/Cursed Finger cookie, which activates its buff when clicked).')}">Onscreen cookies at start</h3>
         <span class="total-chip">${goldenCount} golden · ${wrathCount} wrath · ${goldenCount + wrathCount} total</span>
       </div>
-      <p class="hint">Each onscreen golden or wrath cookie adds +15% to Force the Hand of Fate's backfire chance. Specify each cookie's type and outcome: clicking a starting CF/BS/EF cookie counts as that useful buff. A starting "Other" cookie gives no useful buff and no active buff (unlike a spawned Frenzy/Cookie Storm/Clot/Cursed Finger cookie, which activates its buff when clicked).</p>
       <div class="start-cookie-list">
         ${cookieRows || '<p class="empty-note">No onscreen cookies at start.</p>'}
       </div>
       <div class="row-actions">
-        <button type="button" class="btn btn-small" data-click="add-start-cookie" data-cookie-type="golden">+ Add golden cookie</button>
-        <button type="button" class="btn btn-small" data-click="add-start-cookie" data-cookie-type="wrath">+ Add wrath cookie</button>
+        <button type="button" class="btn btn-small" data-click="add-start-cookie" data-cookie-type="golden" data-tooltip="${esc('Add an onscreen golden cookie at start.')}">+ Add golden cookie</button>
+        <button type="button" class="btn btn-small" data-click="add-start-cookie" data-cookie-type="wrath" data-tooltip="${esc('Add an onscreen wrath cookie at start.')}">+ Add wrath cookie</button>
       </div>
     </div>
   </section>`;
@@ -748,6 +953,8 @@ function actionTypeClass(type: ActionType): string {
       return 'type-click';
     case 'change-towers':
       return 'type-towers';
+    case 'wait':
+      return 'type-wait';
     case 'change-season':
       return 'type-season';
     case 'change-auras':
@@ -768,6 +975,143 @@ function outcomeClassForLabels(labels: readonly string[]): string {
   return useful.length === 1 && classes.size === useful.length ? useful[0]! : 'o-neutral';
 }
 
+interface PredictionState {
+  aura: AuraConfig;
+  activeBuffs: readonly string[];
+  onscreenCount: number;
+}
+
+/** Shorthand for a hypothetical FtHoF cast at a cast count/season. */
+function fthofOutcomeShort(
+  seed: string,
+  castCount: number,
+  season: Season,
+  state: PredictionState,
+): string {
+  const rng = seededRandomForCast(seed, castCount);
+  const failChance = getFailChance('fthof', {
+    aura: state.aura,
+    hasMagicAdept: state.activeBuffs.includes('Magic adept'),
+    hasMagicInept: state.activeBuffs.includes('Magic inept'),
+    onscreenCount: state.onscreenCount,
+  });
+  const success = !doesBackfire(rng(), failChance);
+  const drawn = drawFtHoFOutcome(
+    rng,
+    success,
+    season,
+    state.activeBuffs.includes('Dragonflight'),
+  );
+  return outcomeShort(drawn.outcome);
+}
+
+/**
+ * GFD's chosen spell for a cast count, assuming every spell in the pool is
+ * affordable (the route table's compact outcome summary).
+ */
+function gfdOutcomeShort(seed: string, castCount: number): string {
+  const rng = seededRandomForCast(seed, castCount);
+  const roll = rng();
+  const index = Math.min(
+    GFD_POOL_ORDER.length - 1,
+    Math.max(0, Math.floor(roll * GFD_POOL_ORDER.length)),
+  );
+  const spell = GFD_POOL_ORDER[index];
+  return spell ? SPELLS[spell].abbr : '?';
+}
+
+/**
+ * The compact cast-column summary: "<no season> / <any season other than
+ * Christmas> / <GFD outcome>", using community shorthands only.
+ */
+function renderCastOutcomeInfo(rowPlan: RowPlan): string {
+  const start = rowPlan.before.startSummary;
+  const empty =
+    '<span class="cast-outcomes cast-outcomes-empty">— / — / —</span>' +
+    '<span class="cast-roll cast-roll-empty">—</span>';
+  if (
+    !rowPlan.startValid ||
+    !start ||
+    !Number.isFinite(rowPlan.nominalCastCount)
+  ) {
+    return empty;
+  }
+
+  const castPlan = rowPlan.actions.find((action) => action.entry.action.type === 'cast');
+  let prediction: PredictionState | null = null;
+  if (castPlan?.step) {
+    prediction = {
+      aura: castPlan.step.aurasBefore,
+      activeBuffs: castPlan.step.activeBuffsBefore,
+      onscreenCount: castPlan.step.onscreenBefore,
+    };
+  } else {
+    const f = rowPlan.before.finalState;
+    if (f) {
+      prediction = {
+        aura: f.auras,
+        activeBuffs: f.activeBuffs,
+        onscreenCount: f.onscreen.length,
+      };
+    }
+  }
+  if (!prediction) {
+    return empty;
+  }
+
+  const noSeason = fthofOutcomeShort(
+    start.seed,
+    rowPlan.nominalCastCount,
+    'none',
+    prediction,
+  );
+  const otherSeason = fthofOutcomeShort(
+    start.seed,
+    rowPlan.nominalCastCount,
+    'valentines',
+    prediction,
+  );
+  const gfd = gfdOutcomeShort(start.seed, rowPlan.nominalCastCount);
+  const text = `${noSeason} / ${otherSeason} / G!${gfd}`;
+  const tooltip =
+    `Cast count ${rowPlan.nominalCastCount}: FtHoF outcome with no season / with any season other than Christmas / ` +
+    `G! = GFD's chosen spell (all spells assumed castable).`;
+  // The first draw after seedrandom is the roll that decides FtHoF backfire
+  // and GFD spell selection.
+  const roll = seededRandomForCast(start.seed, rowPlan.nominalCastCount)();
+  return `<span class="cast-outcomes" data-tooltip="${esc(tooltip)}">${esc(text)}</span>
+    <span class="cast-roll" data-tooltip="${esc('First roll after seedrandom — decides FtHoF backfire and GFD spell selection.')}">${roll.toFixed(8)}</span>`;
+}
+
+function standardFormChip(actionPlan: ActionPlan): string | null {
+  const step = actionPlan.step;
+  if (!step) return null;
+  const action = actionPlan.entry.action;
+  const magicChanged = Math.abs(step.magicAfter - step.magicBefore) > 1e-9;
+  const maxMagicChanged = Math.abs(step.magicMAfter - step.magicMBefore) > 1e-9;
+  if (action.type === 'refill-magic') return null;
+  if (action.type !== 'change-towers' && !magicChanged && !maxMagicChanged) return null;
+  return formatStandardForm(step.magicAfter, step.magicMAfter);
+}
+
+function startFormChipHtml(rowPlan: RowPlan): string {
+  if (rowPlan.index !== 0) return '';
+  const start = rowPlan.before.startSummary;
+  if (!start) {
+    return `<span class="route-chip start-chip" data-tooltip="${esc('Starting state (the start is invalid).')}">
+      <span class="chip-main">0. Start</span>
+      <span class="chip-state">— / —</span>
+    </span>`;
+  }
+  const standard = formatStandardForm(start.initialMagic, start.initialMagicM);
+  return `<span class="route-chip start-chip" data-tooltip="${esc(
+    'Fixed starting state at the start of the first cast: magic / max magic. It cannot be moved or deleted.',
+  )}">
+    <span class="chip-main">0. Start</span>
+    <span class="chip-state">${esc(standard)}</span>
+  </span>`;
+}
+
 function iconSvg(name: 'delete' | 'left' | 'right' | 'close'): string {
   const paths: Record<typeof name, string> = {
     delete:
@@ -779,7 +1123,7 @@ function iconSvg(name: 'delete' | 'left' | 'right' | 'close'): string {
   return `<svg class="tool-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
 }
 
-function chipActionText(action: RouteAction): string {
+function chipActionText(action: RouteAction, step?: StepSummary): string {
   switch (action.type) {
     case 'cast': {
       const def = SPELLS[action.spell];
@@ -794,12 +1138,20 @@ function chipActionText(action: RouteAction): string {
     case 'click-onscreen': {
       if (action.cookieType === 'golden') return 'Click golden cookie';
       if (action.cookieType === 'wrath') return 'Click wrath cookie';
+      if (action.spawnedOnly) return 'Click spawned cookie';
       return 'Click cookie';
     }
-    case 'change-towers':
+    case 'change-towers': {
+      if (action.auto) {
+        const towers = step ? step.towersAfter : action.amount;
+        return Number.isFinite(towers) ? `Change towers to ${towers} (auto)` : 'Change towers (auto)';
+      }
       return Number.isFinite(action.amount)
         ? `Change towers to ${action.amount}`
         : 'Change towers';
+    }
+    case 'wait':
+      return `Wait ${Number.isFinite(action.frames) ? action.frames : '?'} frame${action.frames === 1 ? '' : 's'}`;
     case 'change-season':
       return `Change season to ${seasonLabel(action.season)}`;
     case 'change-auras':
@@ -911,6 +1263,7 @@ function describeActionChip(actionPlan: ActionPlan, rowPlan: RowPlan): ChipOutco
       return { text: match[1]!, className: outcomeClassForLabel(match[1]!) };
     }
     case 'change-towers':
+    case 'wait':
     case 'change-season':
     case 'change-auras':
       return null;
@@ -933,8 +1286,13 @@ function renderActionChip(
   const accessible = outcome
     ? `Action ${flatIndex}: ${actionLabel(entry.action)}. Outcome: ${outcome.text}.`
     : `Action ${flatIndex}: ${actionLabel(entry.action)}.`;
-  return `<button type="button" class="${classes.join(' ')}" id="action-${flatIndex}" data-click="action-chip" data-action-id="${entry.id}" data-row-id="${rowPlan.row.id}" aria-label="${esc(accessible)}" title="${esc(titleParts.join(' '))}">
-    <span class="chip-main">${esc(chipActionText(entry.action))}</span>${
+  const stateChip = standardFormChip(actionPlan);
+  return `<button type="button" class="${classes.join(' ')}" id="action-${flatIndex}" data-click="action-chip" data-action-id="${entry.id}" data-row-id="${rowPlan.row.id}" aria-label="${esc(accessible)}" data-tooltip="${esc(titleParts.join(' '))}">
+    <span class="chip-main">${flatIndex}. ${esc(chipActionText(entry.action, step))}</span>${
+      stateChip
+        ? `<span class="chip-state">${esc(stateChip)}</span>`
+        : ''
+    }${
       outcome
         ? `<span class="chip-arrow" aria-hidden="true">→</span><span class="outcome-chip ${outcome.className}">${esc(outcome.text)}</span>`
         : ''
@@ -998,32 +1356,16 @@ function renderPredictions(rowPlan: RowPlan): string {
   return `<div class="prediction-list">${rows}</div>${
     affordable
       ? ''
-      : `<p class="prediction-warning">FtHoF costs ${cost} magic; this row currently has ${esc(formatMagic(stateValue.magic))}. The predicted outcomes are shown anyway.</p>`
+      : `<p class="prediction-warning">FtHoF costs ${cost} magic; this row currently has ${esc(formatMagic(stateValue.magic))}.</p>`
   }`;
 }
 
 function renderRowState(rowPlan: RowPlan): string {
-  const f = rowPlan.before.finalState;
   const castLabel = Number.isFinite(rowPlan.nominalCastCount)
     ? `Cast #${rowPlan.nominalCastCount}`
     : 'Cast #?';
-  const magic = f
-    ? `<span class="state-line"><span class="state-label">Magic</span> <strong>${esc(formatMagic(f.magic))}</strong></span>`
-    : '<span class="state-line"><span class="state-label">Magic</span> <strong>—</strong></span>';
-  const towers = f
-    ? `<span class="state-line"><span class="state-label">Towers</span> <strong>${f.towerCount}</strong> <span class="state-sep">·</span> <span class="state-label">Max magic</span> <strong>${f.magicM}</strong></span>`
-    : '<span class="state-line"><span class="state-label">Towers</span> <strong>—</strong> <span class="state-sep">·</span> <span class="state-label">Max magic</span> <strong>—</strong></span>';
-  const badges: string[] = [];
-  if (!rowPlan.startValid) {
-    badges.push('<span class="row-badge row-badge-bad">Start state invalid</span>');
-  } else if (!rowPlan.reachable) {
-    badges.push(
-      `<span class="row-badge row-badge-warn" title="The route is at cast count ${rowPlan.actualCastCount ?? '?'} when this row starts, but this row is planned for cast count ${rowPlan.nominalCastCount}.">Unreached</span>`,
-    );
-  }
   return `<div class="cast-count">${esc(castLabel)}</div>
-    <div class="state-lines">${magic}${towers}</div>
-    ${badges.length > 0 ? `<div class="row-badges">${badges.join('')}</div>` : ''}`;
+    ${renderCastOutcomeInfo(rowPlan)}`;
 }
 
 function renderRouteRow(
@@ -1039,18 +1381,18 @@ function renderRouteRow(
   if (!rowPlan.reachable && rowPlan.startValid) cellClasses.push('is-unreached');
   if (rowHasProblem) cellClasses.push('has-problem');
   const cellStatus = rowPlan.startValid && !rowPlan.reachable
-    ? `<div class="cell-status"><span class="unreached-badge">Not reached</span><span class="cell-status-note">add an incrementing cast above</span></div>`
+    ? `<div class="cell-status"><span class="unreached-badge" data-tooltip="${esc('The route is at cast count ' + (rowPlan.actualCastCount ?? '?') + ' when this row starts, but this row is planned for cast count ' + rowPlan.nominalCastCount + '. Add an incrementing cast above.')}">Not reached</span></div>`
     : '';
-  const content = hasActions
-    ? `<div class="action-line" role="group" aria-label="Actions in execution order">${rowPlan.actions
-        .map((action, index) => {
-          const chip = renderActionChip(action, rowPlan, problemActions);
-          return index === rowPlan.actions.length - 1
-            ? chip
-            : `${chip}<span class="chip-sep" aria-hidden="true">→</span>`;
-        })
-        .join('')}</div>`
-    : renderPredictions(rowPlan);
+  const startChip = startFormChipHtml(rowPlan);
+  const actionChips = rowPlan.actions.map((action) => renderActionChip(action, rowPlan, problemActions));
+  const actionLine = hasActions
+    ? `<div class="action-line" role="group" aria-label="Actions in execution order">${
+        startChip ? `${startChip}<span class="chip-sep" aria-hidden="true">→</span>` : ''
+      }${actionChips.join('<span class="chip-sep" aria-hidden="true">→</span>')}</div>`
+    : startChip
+      ? `<div class="start-line">${startChip}</div>${renderPredictions(rowPlan)}`
+      : renderPredictions(rowPlan);
+  const content = actionLine;
   const nominal = Number.isFinite(rowPlan.nominalCastCount)
     ? `cast #${rowPlan.nominalCastCount}`
     : 'an unresolved cast count';
@@ -1063,9 +1405,39 @@ function renderRouteRow(
   </tr>`;
 }
 
-function renderActionEditor(entry: ActionForm): string {
-  const action = entry.action;
-  const actionId = entry.id;
+function actionNote(action: RouteAction): string {
+  switch (action.type) {
+    case 'cast':
+      return "Cast cost and backfire chance use the magic max, auras and DI state at this frame. Each onscreen golden/wrath cookie adds +15% to FtHoF's backfire chance. A cast takes one frame by default; check 0-frames to make it instant. GFD schedules its chosen spell for 30 frames later; that inner spell has a 50% backfire floor.";
+    case 'gfd-resolve':
+      return 'Waits until the oldest unresolved GFD is due (cast frame + 30) and resolves <strong>strictly that one</strong> GFD. Other GFDs due in the same frame stay pending. <strong>Important:</strong> pending GFDs also auto-resolve at cast+30 whenever time advances to/past that frame (e.g. during a tower-count wait). If the GFD already auto-resolved, this action fails as an empty resolve — remove the redundant action or use GFD skip before the due frame instead. Fails if nothing is pending.';
+    case 'gfd-skip':
+      return 'Clears all still-pending GFD resolves (the save/reload skip). Cast counts and magic already spent on those GFD casts remain spent; no refunds. Harmless no-op if nothing is pending.';
+    case 'refill-magic':
+      return 'Adds +100 magic, capped at the current max magic. Instant: no frames pass. Up to <strong>two</strong> refills that actually apply are allowed per route (infinite sugar lumps assumed: normal + caramelized lump). As in the game, if magic is already at or above max (including a temporary GFD-refund overflow), the refill button does nothing, does not consume a refill, and is logged as skipped; a third actual refill fails the route.';
+    case 'click-onscreen':
+      return `Clicks the <strong>${esc(
+        clickFilterLabel(
+          action.cookieType ?? 'any',
+          action.outcomeFilter,
+          action.order ?? 'oldest',
+          Boolean(action.spawnedOnly),
+        ),
+      )}</strong>. Fails if no onscreen cookie matches. Clicking consumes the cookie and reduces the onscreen count. With "Spawned in-route?" checked, starting cookies are ignored. Specific spawned outcomes can be targeted individually; <strong>Other / non-useful</strong> is a wildcard over all non-useful cookies. Clicking a spawned non-useful buff cookie still activates that buff (so Stretch Time no longer fizzles), whereas a starting "Other" cookie grants no active buff.`;
+    case 'change-towers':
+      return 'Sets the tower count immediately and waits for the next 5-frame max-magic update (5 frames at a tick, 1–4 at a non-tick; no time passes if the count is unchanged). Magic clamps to the new maximum at the update. Exceeding the metamax set above fails. The max-magic and tower-count sides update each other. With <strong>Auto</strong> checked, the tower count is the lowest one whose max magic holds the current magic at this point in the route.';
+    case 'wait':
+      return 'Advances the given number of frames. Magic regenerates every frame, max magic updates every 5 frames, and pending GFDs resolve when their due frame is reached.';
+    case 'change-season':
+      return "Instant and free. Valentine's adds one extra RNG draw during golden-cookie initialisation (a texture roll), shifting FtHoF outcomes. It affects direct FtHoF at cast time and GFD-selected FtHoF at resolve time.";
+    case 'change-auras':
+      return `Instant and free. ${esc(renderAuraNote(action.auras))} Two aura slots, fully trained dragon assumed (so Reality Bending contributes 0.1× Supreme Intellect).`;
+  }
+}
+
+function renderActionEditor(actionPlan: ActionPlan): string {
+  const action = actionPlan.entry.action;
+  const actionId = actionPlan.entry.id;
   switch (action.type) {
     case 'cast':
       return `<div class="param-row">
@@ -1074,27 +1446,20 @@ function renderActionEditor(entry: ActionForm): string {
             ${renderSpellOptions(action.spell)}
           </select>
         </div>
-        <p class="action-note">Cast cost and backfire chance use the magic max, auras and DI state at this frame. Each onscreen golden/wrath cookie adds +15% to FtHoF's backfire chance. GFD schedules its chosen spell for 30 frames later; that inner spell has a 50% backfire floor.</p>`;
+        <div class="param-row param-check-row">
+          <label class="inline-check" for="modify-action-zero-frames">
+            <input type="checkbox" id="modify-action-zero-frames" data-action-id="${actionId}" data-action-field="zeroFrames" ${action.zeroFrames ? 'checked' : ''} />
+            <span>0-frames</span>
+          </label>
+        </div>`;
 
     case 'gfd-resolve':
-      return `<p class="action-note">Waits until the oldest unresolved GFD is due (cast frame + 30) and resolves it. If several GFDs are due at that same frame, all of them resolve then. <strong>Important:</strong> pending GFDs also auto-resolve at cast+30 whenever time advances to/past that frame (e.g. during a tower-count wait). If the GFD already auto-resolved, this action fails as an empty resolve — remove the redundant action or use GFD skip before the due frame instead. Fails if nothing is pending.</p>`;
-
     case 'gfd-skip':
-      return `<p class="action-note">Clears all still-pending GFD resolves (the save/reload skip). Cast counts and magic already spent on those GFD casts remain spent; no refunds. Harmless no-op if nothing is pending.</p>`;
-
     case 'refill-magic':
-      return `<p class="action-note">Adds +100 magic, capped at the current max magic. Instant: no frames pass. Up to <strong>two</strong> refills that actually apply are allowed per route (infinite sugar lumps assumed: normal + caramelized lump). As in the game, if magic is already at or above max (including a temporary GFD-refund overflow), the refill button does nothing, does not consume a refill, and is logged as skipped; a third actual refill fails the route.</p>`;
+      return '';
 
     case 'click-onscreen':
       return `<div class="param-row">
-          <label for="modify-action-cookie-type">Cookie</label>
-          <select id="modify-action-cookie-type" data-action-id="${actionId}" data-action-field="cookieType">
-            ${optionHtml('any', 'Any golden/wrath cookie', action.cookieType === 'any')}
-            ${optionHtml('golden', 'Golden cookie only', action.cookieType === 'golden')}
-            ${optionHtml('wrath', 'Wrath cookie only', action.cookieType === 'wrath')}
-          </select>
-        </div>
-        <div class="param-row">
           <label for="modify-action-outcome-filter">Outcome</label>
           <select id="modify-action-outcome-filter" data-action-id="${actionId}" data-action-field="outcomeFilter">
             ${optionHtml('any', 'Any outcome', action.outcomeFilter === 'any')}
@@ -1117,23 +1482,48 @@ function renderActionEditor(entry: ActionForm): string {
             ${optionHtml('other', 'Other / non-useful (any non-useful outcome)', action.outcomeFilter === 'other')}
           </select>
         </div>
-        <div class="param-row">
-          <label for="modify-action-order">Which one</label>
-          <select id="modify-action-order" data-action-id="${actionId}" data-action-field="order">
-            ${optionHtml('oldest', 'Oldest matching', action.order === 'oldest')}
-            ${optionHtml('newest', 'Newest matching', action.order === 'newest')}
-          </select>
-        </div>
-        <p class="action-note">Clicks the <strong>${esc(clickFilterLabel(action.cookieType, action.outcomeFilter, action.order))}</strong>. Fails if no onscreen cookie matches. Clicking consumes the cookie and reduces the onscreen count. Specific spawned outcomes can be targeted individually (so a Frenzy can be chosen separately from a Lucky in the middle of the onscreen list); <strong>Other / non-useful</strong> is a wildcard over all non-useful cookies. Clicking a spawned non-useful buff cookie still activates that buff (so Stretch Time no longer fizzles), whereas a starting "Other" cookie grants no active buff.</p>`;
+        <div class="param-row param-check-row">
+          <label class="inline-check" for="modify-action-spawned-only">
+            <input type="checkbox" id="modify-action-spawned-only" data-action-id="${actionId}" data-action-field="spawnedOnly" ${action.spawnedOnly ? 'checked' : ''} />
+            <span>Spawned in-route?</span>
+          </label>
+        </div>`;
 
     case 'change-towers': {
-      const amountValue = Number.isFinite(action.amount) ? String(action.amount) : '';
+      const level = startTowerLevel();
+      const metamax = startMetamax();
+      let towers = action.amount;
+      if (action.auto) {
+        const magicAtPoint = actionPlan.step?.magicBefore;
+        if (magicAtPoint !== undefined && Number.isFinite(magicAtPoint)) {
+          towers = autoTowerCountForMagic(magicAtPoint, level, metamax);
+        }
+      }
+      const towerValue = Number.isFinite(towers) ? String(towers) : '';
+      const maxMagic = magicMText(towers, level);
+      const disabled = action.auto ? 'disabled' : '';
       return `<div class="param-row">
-          <label for="modify-action-towers">New tower count</label>
-          <input id="modify-action-towers" type="number" min="0" step="1" data-action-id="${actionId}" data-action-field="amount" value="${esc(amountValue)}" inputmode="numeric" />
+          <label for="modify-action-towers">Max magic / Tower count</label>
+          <div class="split-input" role="group" aria-label="Max magic / Tower count">
+            <label class="sr-only" for="modify-action-towers-magic">New max magic</label>
+            <input id="modify-action-towers-magic" type="number" min="0" step="1" data-action-id="${actionId}" data-action-field="amountMagic" value="${esc(maxMagic)}" placeholder="max magic" inputmode="numeric" aria-label="New max magic" ${disabled} />
+            <span class="split-divider" aria-hidden="true"></span>
+            <input id="modify-action-towers" type="number" min="0" step="1" data-action-id="${actionId}" data-action-field="amount" value="${esc(towerValue)}" placeholder="tower count" inputmode="numeric" aria-label="New tower count" ${disabled} />
+          </div>
         </div>
-        <p class="action-note">Sets the tower count immediately and waits for the next 5-frame max-magic update (5 frames at a tick, 1–4 at a non-tick; no time passes if the count is unchanged). Magic clamps to the new maximum at the update. Exceeding the metamax set above fails.</p>`;
+        <div class="param-row param-check-row">
+          <label class="inline-check" for="modify-action-auto">
+            <input type="checkbox" id="modify-action-auto" data-action-id="${actionId}" data-action-field="auto" ${action.auto ? 'checked' : ''} />
+            <span>Auto</span>
+          </label>
+        </div>`;
     }
+
+    case 'wait':
+      return `<div class="param-row">
+          <label for="modify-action-wait">Frames</label>
+          <input id="modify-action-wait" type="number" min="0" step="1" data-action-id="${actionId}" data-action-field="frames" value="${esc(Number.isFinite(action.frames) ? String(action.frames) : '')}" inputmode="numeric" />
+        </div>`;
 
     case 'change-season':
       return `<div class="param-row">
@@ -1141,8 +1531,7 @@ function renderActionEditor(entry: ActionForm): string {
           <select id="modify-action-season" data-action-id="${actionId}" data-action-field="season">
             ${SEASON_OPTIONS.map((o) => optionHtml(o.value, o.label, o.value === action.season)).join('')}
           </select>
-        </div>
-        <p class="action-note">Instant and free. Valentine's adds one extra RNG draw during golden-cookie initialisation (a texture roll), shifting FtHoF outcomes. It affects direct FtHoF at cast time and GFD-selected FtHoF at resolve time.</p>`;
+        </div>`;
 
     case 'change-auras':
       return `<div class="param-row">
@@ -1150,8 +1539,7 @@ function renderActionEditor(entry: ActionForm): string {
           <select id="modify-action-auras" data-action-id="${actionId}" data-action-field="auras">
             ${AURA_OPTIONS.map((o) => optionHtml(o.value, o.label, o.value === action.auras)).join('')}
           </select>
-        </div>
-        <p class="action-note">Instant and free. ${esc(renderAuraNote(action.auras))} Two aura slots, fully trained dragon assumed (so Reality Bending contributes 0.1× Supreme Intellect).</p>`;
+        </div>`;
   }
 }
 
@@ -1168,9 +1556,9 @@ function renderRouteSection(plan: RoutePlan | null): string {
     seedSpecified && plan
       ? `<div class="route-table-wrap">
           <table class="route-table">
-            <caption class="sr-only">Route planner. Each row is a planned cast count with live state on the left and predictions or planned actions on the right.</caption>
+            <caption class="sr-only">Route planner. Each row is a planned cast count with compact outcome predictions on the left and planned actions or FtHoF predictions on the right.</caption>
             <thead>
-              <tr><th scope="col">Cast / state</th><th scope="col">Prediction / planned actions</th></tr>
+              <tr><th scope="col">Cast / outcomes</th><th scope="col">Prediction / planned actions</th></tr>
             </thead>
             <tbody>${plan.rows
               .map((rowPlan) =>
@@ -1180,16 +1568,14 @@ function renderRouteSection(plan: RoutePlan | null): string {
           </table>
         </div>
         <div class="route-row-tools">
-          <button type="button" class="btn btn-small btn-ghost" id="remove-last-row" data-click="remove-last-row" ${state.rows.length <= 1 ? 'disabled' : ''}>Remove last row</button>
-          <span class="route-row-tools-note">Only the last row can be removed.</span>
+          <button type="button" class="btn btn-small btn-ghost" id="remove-last-row" data-click="remove-last-row" data-tooltip="${esc('Only the last row can be removed.')}" ${state.rows.length <= 1 ? 'disabled' : ''}>Remove last row</button>
         </div>`
       : `<p class="empty-note route-seed-note">Enter a game seed above to see the route table and live predictions.</p>`;
 
   return `<section class="panel" id="route-section" aria-labelledby="route-heading">
     <div class="panel-head">
       <div>
-        <h2 id="route-heading"><span class="step-num">2</span> Route</h2>
-        <p class="hint">Each row is one planner slot. The top row starts at the current all-time cast count; a cast is always the last action in its row. Click a right cell to open the tools, where adding a cast in a slot advances the route to the next cast count. Empty cells show live Default and Valentine's FtHoF predictions. Rows below a slot that did not advance are marked unreached and are reported by Check route if they contain actions.</p>
+        <h2 id="route-heading" data-tooltip="${esc("Each row is one planner slot. The top row starts at the current all-time cast count; a cast is always the last action in its row. Click a right cell to open the tools, where adding a cast in a slot advances the route to the next cast count. Empty cells show live Default and Valentine's FtHoF predictions. Rows below a slot that did not advance are marked unreached and are reported by Check route if they contain actions.")}"><span class="step-num">2</span> Route</h2>
       </div>
       <span class="count-pill">${state.rows.length} row${state.rows.length === 1 ? '' : 's'} · ${actionCount} action${actionCount === 1 ? '' : 's'}</span>
     </div>
@@ -1197,15 +1583,14 @@ function renderRouteSection(plan: RoutePlan | null): string {
     ${table}
 
     <div class="route-footer">
-      <button type="button" class="btn btn-primary btn-large" data-click="check">Check route</button>
-      <button type="button" class="btn btn-ghost" data-click="clear-route">Clear route</button>
-      <span class="route-footer-note">Runs entirely in your browser against the v2.058 model.</span>
+      <button type="button" class="btn btn-primary btn-large" data-click="check" data-tooltip="${esc('Runs entirely in your browser against the v2.058 model.')}">Check route</button>
+      <button type="button" class="btn btn-ghost" data-click="clear-route" data-tooltip="${esc('Removes every action and returns the route to two empty planning rows.')}">Clear route</button>
     </div>
 
     <div class="route-transfer" role="group" aria-label="Save and share this route">
       <span class="route-transfer-label">Save &amp; share</span>
-      <button type="button" class="btn btn-small" data-click="export-code">Export code</button>
-      <button type="button" class="btn btn-small" data-click="import-code">Import code</button>
+      <button type="button" class="btn btn-small" data-click="export-code" data-tooltip="${esc('Copy the current start state and route as a GRC2 code.')}">Export code</button>
+      <button type="button" class="btn btn-small" data-click="import-code" data-tooltip="${esc('Restore a saved start state, route and result from a GRC2 code.')}">Import code</button>
       <span class="route-transfer-status" id="route-transfer-status" role="status" aria-live="polite"></span>
     </div>
   </section>`;
@@ -1216,34 +1601,42 @@ function renderAddPopover(rowPlan: RowPlan): string {
   const bubbles = ACTION_TYPES.map((actionType) => {
     const isCast = actionType.type === 'cast';
     const disabled = isCast && hasCast;
-    return `<button type="button" class="add-bubble ${actionTypeClass(actionType.type)}" id="add-action-${actionType.type}" data-click="add-action-bubble" data-action-type="${actionType.type}" ${disabled ? 'disabled' : ''}>
+    const note = actionNote(defaultAction(actionType.type));
+    return `<button type="button" class="add-bubble ${actionTypeClass(actionType.type)}" id="add-action-${actionType.type}" data-click="add-action-bubble" data-action-type="${actionType.type}" data-tooltip="${esc(note)}" ${disabled ? 'disabled' : ''}>
       <span class="add-bubble-plus" aria-hidden="true">+</span>
       <span>${esc(actionType.label)}</span>
     </button>`;
   }).join('');
   return `<div class="toolbar-popover" id="route-add-popover" role="dialog" aria-label="Add an action">
     <div class="popover-head">
-      <h3>Add action</h3>
+      <h3 data-tooltip="${esc('Click a bubble to add that action. Non-cast actions are inserted before a cast; a cast is always last and only one cast fits per cell.')}">Add action</h3>
       <span class="popover-sub">Row ${rowPlan.index + 1} · cast #${Number.isFinite(rowPlan.nominalCastCount) ? rowPlan.nominalCastCount : '?'}</span>
     </div>
-    <p class="popover-hint">Click a bubble to add that action. Non-cast actions are inserted before a cast; a cast is always last and only one cast fits per cell.</p>
     <div class="add-bubbles">${bubbles}</div>
   </div>`;
 }
 
 function renderModifyPopover(rowPlan: RowPlan, selectedActionId: number | null): string {
+  const infoButton = (disabled = false): string =>
+    `<button type="button" class="info-btn" id="modify-info-toggle" data-click="toggle-modify-info" aria-expanded="${state.modifyInfoOpen}" aria-label="Action help" ${disabled ? 'disabled' : ''}>?</button>`;
   if (rowPlan.actions.length === 0) {
+    const help = state.modifyInfoOpen
+      ? `<div class="modify-info" role="note">This cell has no actions yet. Add one first.</div>`
+      : '';
     return `<div class="toolbar-popover" id="route-modify-popover" role="dialog" aria-label="Modify current actions">
-      <div class="popover-head"><h3>Modify current actions</h3></div>
-      <p class="popover-hint">This cell has no actions yet. Add one first.</p>
+      <div class="popover-head">
+        <h3>Modify current actions</h3>
+        <div class="popover-head-right">${infoButton()}</div>
+      </div>
+      ${help}
     </div>`;
   }
   const picker = rowPlan.actions
-    .map((actionPlan, index) => {
+    .map((actionPlan) => {
       const active = actionPlan.entry.id === selectedActionId;
       return `<button type="button" class="picker-chip ${actionTypeClass(actionPlan.entry.action.type)}${active ? ' is-active' : ''}" id="modify-pick-${actionPlan.entry.id}" data-click="pick-modify-action" data-action-id="${actionPlan.entry.id}" aria-pressed="${active}">
-        <span class="picker-index" aria-hidden="true">${index + 1}</span>
-        <span>${esc(chipActionText(actionPlan.entry.action))}</span>
+        <span class="picker-index" aria-hidden="true">${actionPlan.flatIndex}.</span>
+        <span>${esc(chipActionText(actionPlan.entry.action, actionPlan.step))}</span>
       </button>`;
     })
     .join('');
@@ -1253,17 +1646,28 @@ function renderModifyPopover(rowPlan: RowPlan, selectedActionId: number | null):
   const editor = selectedPlan
     ? `<div class="modify-editor">
         <div class="modify-editor-head">
-          <h4>Action ${rowPlan.actions.indexOf(selectedPlan) + 1} parameters</h4>
+          <h4>Action ${selectedPlan.flatIndex} parameters</h4>
           <span class="popover-sub">${esc(actionLabel(selectedPlan.entry.action))}</span>
         </div>
-        ${renderActionEditor(selectedPlan.entry)}
+        ${renderActionEditor(selectedPlan)}
       </div>`
-    : `<p class="popover-hint">Select an action above to open its parameter tooltip.</p>`;
+    : '';
+  const help = state.modifyInfoOpen
+    ? `<div class="modify-info" role="note">${
+        selectedPlan
+          ? actionNote(selectedPlan.entry.action)
+          : 'Select an action above to see its help.'
+      }</div>`
+    : '';
   return `<div class="toolbar-popover" id="route-modify-popover" role="dialog" aria-label="Modify current actions">
     <div class="popover-head">
       <h3>Modify current actions</h3>
-      <span class="popover-sub">Row ${rowPlan.index + 1} · cast #${Number.isFinite(rowPlan.nominalCastCount) ? rowPlan.nominalCastCount : '?'}</span>
+      <div class="popover-head-right">
+        <span class="popover-sub">Row ${rowPlan.index + 1} · cast #${Number.isFinite(rowPlan.nominalCastCount) ? rowPlan.nominalCastCount : '?'}</span>
+        ${infoButton()}
+      </div>
     </div>
+    ${help}
     <div class="modify-picker" role="group" aria-label="Actions in order">${picker}</div>
     ${editor}
   </div>`;
@@ -1300,12 +1704,12 @@ function renderRouteToolbar(plan: RoutePlan | null): string {
         <span class="route-toolbar-note" role="status" aria-live="polite">${notice ? esc(notice) : `Editing cell ${rowPlan.index + 1}.`}</span>
       </div>
       <div class="route-toolbar-buttons">
-        <button type="button" class="btn btn-small route-tool-btn" id="route-toolbar-add" data-click="toolbar-add-toggle" aria-expanded="${panel === 'add'}" aria-controls="route-add-popover" aria-haspopup="dialog">Add action</button>
-        <button type="button" class="btn btn-small route-tool-btn" id="route-toolbar-modify" data-click="toolbar-modify-toggle" aria-expanded="${panel === 'modify'}" aria-controls="route-modify-popover" aria-haspopup="dialog" ${hasActions ? '' : 'disabled'}>Modify current actions</button>
-        <button type="button" class="icon-btn route-tool-icon" id="route-toolbar-delete" data-click="arm-tool" data-tool="delete" aria-label="Delete an action" aria-pressed="${armed === 'delete'}" title="Delete: click an action in this cell" ${hasActions ? '' : 'disabled'}>${iconSvg('delete')}</button>
-        <button type="button" class="icon-btn route-tool-icon" id="route-toolbar-swap-left" data-click="arm-tool" data-tool="swap-left" aria-label="Swap an action with the action to its left" aria-pressed="${armed === 'swap-left'}" title="Swap with left: click an action in this cell" ${hasActions ? '' : 'disabled'}>${iconSvg('left')}</button>
-        <button type="button" class="icon-btn route-tool-icon" id="route-toolbar-swap-right" data-click="arm-tool" data-tool="swap-right" aria-label="Swap an action with the action to its right" aria-pressed="${armed === 'swap-right'}" title="Swap with right: click an action in this cell" ${hasActions ? '' : 'disabled'}>${iconSvg('right')}</button>
-        <button type="button" class="icon-btn route-toolbar-close" id="route-toolbar-close" data-click="toolbar-close" aria-label="Close cell tools" title="Close">${iconSvg('close')}</button>
+        <button type="button" class="btn btn-small route-tool-btn" id="route-toolbar-add" data-click="toolbar-add-toggle" aria-expanded="${panel === 'add'}" aria-controls="route-add-popover" aria-haspopup="dialog" data-tooltip="${esc('Click a bubble to add that action. Non-cast actions are inserted before a cast; a cast is always last and only one cast fits per cell.')}">Add action</button>
+        <button type="button" class="btn btn-small route-tool-btn" id="route-toolbar-modify" data-click="toolbar-modify-toggle" aria-expanded="${panel === 'modify'}" aria-controls="route-modify-popover" aria-haspopup="dialog" data-tooltip="${esc('Select an action above to open its parameter tooltip.')}" ${hasActions ? '' : 'disabled'}>Modify current actions</button>
+        <button type="button" class="icon-btn route-tool-icon" id="route-toolbar-delete" data-click="arm-tool" data-tool="delete" aria-label="Delete an action" aria-pressed="${armed === 'delete'}" data-tooltip="${esc('Delete: click an action in this cell')}" ${hasActions ? '' : 'disabled'}>${iconSvg('delete')}</button>
+        <button type="button" class="icon-btn route-tool-icon" id="route-toolbar-swap-left" data-click="arm-tool" data-tool="swap-left" aria-label="Swap an action with the action to its left" aria-pressed="${armed === 'swap-left'}" data-tooltip="${esc('Swap with left: click an action in this cell')}" ${hasActions ? '' : 'disabled'}>${iconSvg('left')}</button>
+        <button type="button" class="icon-btn route-tool-icon" id="route-toolbar-swap-right" data-click="arm-tool" data-tool="swap-right" aria-label="Swap an action with the action to its right" aria-pressed="${armed === 'swap-right'}" data-tooltip="${esc('Swap with right: click an action in this cell')}" ${hasActions ? '' : 'disabled'}>${iconSvg('right')}</button>
+        <button type="button" class="icon-btn route-toolbar-close" id="route-toolbar-close" data-click="toolbar-close" aria-label="Close cell tools" data-tooltip="${esc('Close cell tools.')}">${iconSvg('close')}</button>
       </div>
     </div>
   </section>`;
@@ -1380,33 +1784,39 @@ function renderProblems(result: RouteResult): string {
   </div>`;
 }
 
-function buffRow(label: string, expected: number, actual: number, isTotal = false): string {
-  const match = expected === actual;
+function buffRow(
+  label: string,
+  expected: string,
+  actual: string,
+  match: boolean,
+  isTotal = false,
+): string {
   return `<tr class="${isTotal ? 'total-row' : ''}">
     <th scope="row">${esc(label)}</th>
-    <td class="num">${expected}</td>
-    <td class="num">${actual}</td>
+    <td class="num">${esc(expected)}</td>
+    <td class="num">${esc(actual)}</td>
     <td class="match-cell"><span class="match ${match ? 'match-ok' : 'match-bad'}">${match ? '✓' : '✗'}</span></td>
   </tr>`;
 }
 
 function renderBuffTable(result: RouteResult): string {
+  const cfMatch = (result.expected.cf > 0) === (result.actual.cf > 0);
+  const efMatch = (result.expected.ef > 0) === (result.actual.ef > 0);
   return `<div class="result-section">
-    <h3>Useful buffs</h3>
+    <h3 data-tooltip="${esc('Buffs are counted when a golden/wrath cookie is clicked. Spawned-but-unclicked cookies do not count. CF and EF are YES/NO because they do not stack with themselves; BS keeps its count.')}">Useful buffs</h3>
     <div class="table-scroll buff-table-scroll" tabindex="0" role="region" aria-label="Useful buffs table">
       <table class="buff-table">
         <thead>
           <tr><th scope="col">Buff</th><th scope="col">Expected</th><th scope="col">Actual</th><th scope="col">Match</th></tr>
         </thead>
         <tbody>
-          ${buffRow('Click Frenzy (CF)', result.expected.cf, result.actual.cf)}
-          ${buffRow('Building Special (BS)', result.expected.bs, result.actual.bs)}
-          ${buffRow('Elder Frenzy (EF)', result.expected.ef, result.actual.ef)}
-          ${buffRow('Total', result.expectedTotal, result.actualTotal, true)}
+          ${buffRow('Click Frenzy (CF)', usefulValue('cf', result.expected.cf), usefulValue('cf', result.actual.cf), cfMatch)}
+          ${buffRow('Building Special (BS)', String(result.expected.bs), String(result.actual.bs), result.expected.bs === result.actual.bs)}
+          ${buffRow('Elder Frenzy (EF)', usefulValue('ef', result.expected.ef), usefulValue('ef', result.actual.ef), efMatch)}
+          ${buffRow('Total', String(result.expectedTotal), String(result.actualTotal), result.expectedTotal === result.actualTotal, true)}
         </tbody>
       </table>
     </div>
-    <p class="table-note">Buffs are counted when a golden/wrath cookie is clicked. Spawned-but-unclicked cookies do not count.</p>
   </div>`;
 }
 
@@ -1420,81 +1830,63 @@ function statHtml(label: string, value: string, wide = false): string {
 function renderFinalState(result: RouteResult): string {
   const f = result.finalState;
   if (!f) return '';
-  const onscreenContent = f.onscreen.length
-    ? `<div class="chip-list">${f.onscreen
+  const refillsNote =
+    f.refillsUsed > 0
+      ? ` (refilled ${f.refillsUsed} time${f.refillsUsed === 1 ? '' : 's'})`
+      : '';
+  const seconds = formatMagic(f.frame / FPS);
+  const buffsContent = f.activeBuffs.length
+    ? `<div class="chip-list">${f.activeBuffs.map((b) => `<span class="buff-chip">${esc(b)}</span>`).join('')}</div>`
+    : 'none';
+  const onscreenStat = f.onscreen.length
+    ? `<div class="stat stat-wide"><span class="stat-label">Onscreen cookies (${f.onscreen.length})</span><div class="stat-value"><div class="chip-list">${f.onscreen
         .map(
           (c) =>
             `<span class="cookie-chip cookie-${c.type}${c.usefulKind ? ` cookie-useful` : ''}">${esc(c.label)}</span>`,
         )
-        .join('')}</div>`
-    : 'none';
-  const pendingContent = f.pendingGfds.length
-    ? `<div class="chip-list">${f.pendingGfds
+        .join('')}</div></div></div>`
+    : '';
+  const pendingStat = f.pendingGfds.length
+    ? `<div class="stat stat-wide"><span class="stat-label">Pending GFD resolves (${f.pendingGfds.length})</span><div class="stat-value"><div class="chip-list">${f.pendingGfds
         .map(
           (p) =>
-            `<span class="cookie-chip pending-chip">GFD #${p.seq}: ${esc(p.spellName)} — resolves f${p.dueFrame}</span>`,
+            `<span class="cookie-chip pending-chip">GFD #${p.seq}: ${esc(p.spellName)} — resolves ${p.dueFrame}</span>`,
         )
-        .join('')}</div>`
-    : 'none';
-  const buffsContent = f.activeBuffs.length
-    ? `<div class="chip-list">${f.activeBuffs.map((b) => `<span class="buff-chip">${esc(b)}</span>`).join('')}</div>`
-    : 'none';
+        .join('')}</div></div></div>`
+    : '';
 
   return `<div class="result-section">
     <h3>Final state</h3>
     <div class="stat-grid">
-      ${statHtml('Frame', `f${f.frame}`)}
-      ${statHtml('Magic / max', `${esc(formatMagic(f.magic))} / ${f.magicM}`)}
-      ${statHtml('Towers', `${f.towerCount} (level ${f.towerLevel}, metamax ${f.metamax})`)}
-      ${statHtml('All-time casts', `${f.spellsCastTotal}${result.startSummary ? ` (started at ${result.startSummary.startingCastCount})` : ''}`)}
-      ${statHtml('Sugar-lump refills', `${f.refillsUsed} / ${f.maxRefills ?? MAX_SUGAR_LUMP_REFILLS}`)}
-      ${statHtml('Season', esc(seasonLabel(f.season)))}
-      ${statHtml('Auras', esc(auraLabel(f.auras)))}
-      <div class="stat stat-wide"><span class="stat-label">Onscreen cookies (${f.onscreen.length})</span><div class="stat-value${f.onscreen.length ? '' : ' muted'}">${onscreenContent}</div></div>
-      <div class="stat stat-wide"><span class="stat-label">Pending GFD resolves (${f.pendingGfds.length})</span><div class="stat-value${f.pendingGfds.length ? '' : ' muted'}">${pendingContent}</div></div>
+      ${statHtml('Frame', `${f.frame} (${seconds}s)`)}
+      ${statHtml('Final magic / max', `${esc(formatMagic(f.magic))} / ${f.magicM}${esc(refillsNote)}`)}
+      ${onscreenStat}
+      ${pendingStat}
       <div class="stat stat-wide"><span class="stat-label">Active buffs (no expiry tracking)</span><div class="stat-value${f.activeBuffs.length ? '' : ' muted'}">${buffsContent}</div></div>
     </div>
   </div>`;
 }
 
-function renderUsefulEvents(result: RouteResult): string {
-  if (result.usefulEvents.length === 0) {
-    return `<div class="result-section">
-      <h3>Useful buffs gained</h3>
-      <p class="empty-note">No useful buffs were gained by clicking cookies.</p>
-    </div>`;
-  }
-  const rows = result.usefulEvents
-    .map((ev) => {
-      const kindClass = ev.buff === 'cf' ? 'cf' : ev.buff === 'bs' ? 'bs' : 'ef';
-      return `<li class="useful-event">
-        <span class="buff-chip useful-${kindClass}">${esc(USEFUL_SHORT[ev.buff])} — ${esc(USEFUL_BUFF_NAMES[ev.buff])}</span>
-        <span class="useful-detail">from <strong>${esc(ev.cookieLabel)}</strong>${ev.cookieSource === 'starting' ? ' (starting cookie)' : ' (spawned)'} · <a href="#action-${ev.actionIndex}" data-click="scroll-action" data-index="${ev.actionIndex}">action ${ev.actionIndex}</a> · frame ${ev.frame}</span>
-      </li>`;
-    })
-    .join('');
-  return `<div class="result-section">
-    <h3>Useful buffs gained</h3>
-    <ul class="useful-event-list">${rows}</ul>
-  </div>`;
+function changeDisplay(before: string, after: string): string {
+  return before === after ? before : `${before} → ${after}`;
 }
 
 function stepRow(step: StepSummary): string {
   const hasProblem = step.problems.length > 0;
-  const frames = step.frameStart === step.frameEnd ? `f${step.frameStart}` : `f${step.frameStart} → f${step.frameEnd}`;
+  const frames = changeDisplay(String(step.frameStart), String(step.frameEnd));
   const problemMark = hasProblem
-    ? '<span class="step-problem-mark" title="This action has a problem"><span aria-hidden="true">⚠</span><span class="sr-only">Problem: </span></span> '
+    ? '<span class="step-problem-mark" data-tooltip="This action has a problem"><span aria-hidden="true">⚠</span><span class="sr-only">Problem: </span></span> '
     : '';
   return `<tr class="${hasProblem ? 'step-problem' : ''}">
     <td class="num"><a href="#action-${step.index}" data-click="scroll-action" data-index="${step.index}">${step.index}</a></td>
     <td class="step-action">${problemMark}${esc(step.label)}</td>
     <td class="num">${frames}</td>
-    <td class="num">${esc(formatMagic(step.magicBefore))} → ${esc(formatMagic(step.magicAfter))}</td>
-    <td class="num">${step.magicMBefore} → ${step.magicMAfter}</td>
-    <td class="num">${step.towersBefore} → ${step.towersAfter}</td>
-    <td class="num">${step.castCountBefore} → ${step.castCountAfter}</td>
-    <td class="num">${step.onscreenBefore} → ${step.onscreenAfter}</td>
-    <td class="num">${step.pendingBefore} → ${step.pendingAfter}</td>
+    <td class="num">${changeDisplay(esc(formatMagic(step.magicBefore)), esc(formatMagic(step.magicAfter)))}</td>
+    <td class="num">${changeDisplay(String(step.magicMBefore), String(step.magicMAfter))}</td>
+    <td class="num">${changeDisplay(String(step.towersBefore), String(step.towersAfter))}</td>
+    <td class="num">${changeDisplay(String(step.castCountBefore), String(step.castCountAfter))}</td>
+    <td class="num">${changeDisplay(String(step.onscreenBefore), String(step.onscreenAfter))}</td>
+    <td class="num">${changeDisplay(String(step.pendingBefore), String(step.pendingAfter))}</td>
   </tr>`;
 }
 
@@ -1505,7 +1897,7 @@ function renderSteps(result: RouteResult): string {
       <p class="empty-note">The route has no actions.</p>
     </details>`;
   }
-  return `<details class="subdetails" open>
+  return `<details class="subdetails">
     <summary>Action summary (${result.steps.length} action${result.steps.length === 1 ? '' : 's'})</summary>
     <div class="table-scroll" tabindex="0" role="region" aria-label="Action summary table, scrolls horizontally">
       <table class="steps-table">
@@ -1528,23 +1920,38 @@ function renderSteps(result: RouteResult): string {
   </details>`;
 }
 
+function traceStateText(event: TraceEvent): string | null {
+  if (
+    event.magic === undefined ||
+    event.magicM === undefined ||
+    event.onscreenCount === undefined ||
+    event.pendingCount === undefined
+  ) {
+    return null;
+  }
+  const gcs = `${event.onscreenCount}GC${event.onscreenCount === 1 ? '' : 's'}`;
+  return `${formatStandardForm(event.magic, event.magicM)}, ${gcs}, ${event.pendingCount} pending`;
+}
+
 function traceEventHtml(event: TraceEvent): string {
   const tone = event.tone ?? 'neutral';
+  const state = traceStateText(event);
   return `<li class="trace-event trace-${tone}">
     <div class="trace-meta">
-      <span class="chip frame-chip">f${event.frame}</span>
-      ${event.actionIndex !== undefined ? `<span class="chip action-chip">action ${event.actionIndex}</span>` : ''}
+      <span class="chip frame-chip">frame ${event.frame}</span>
+      ${event.actionIndex !== undefined ? `<span class="chip action-chip">row ${event.actionIndex}</span>` : ''}
       <span class="chip kind-chip kind-${esc(event.kind)}">${esc(event.kind)}</span>
     </div>
     <div class="trace-content">
       <strong>${esc(event.title)}</strong>
       ${event.detail ? `<p>${esc(event.detail)}</p>` : ''}
     </div>
+    ${state ? `<span class="trace-state">${esc(state)}</span>` : ''}
   </li>`;
 }
 
 function renderTrace(result: RouteResult): string {
-  return `<details class="subdetails" ${result.status === 'FAILING' ? 'open' : ''}>
+  return `<details class="subdetails">
     <summary>Simulation trace (${result.events.length} event${result.events.length === 1 ? '' : 's'})</summary>
     <ol class="trace-list">${result.events.map(traceEventHtml).join('')}</ol>
   </details>`;
@@ -1560,7 +1967,7 @@ function renderResultContext(result: RouteResult): string {
     <span><strong>Metamax</strong> ${s.metamax}</span>
     <span><strong>Initial towers</strong> ${s.initialTowerCount}</span>
     <span><strong>Initial magic</strong> ${esc(formatMagic(s.initialMagic))} / ${s.initialMagicM}</span>
-    <span><strong>Expected</strong> CF ${s.expected.cf} · BS ${s.expected.bs} · EF ${s.expected.ef}</span>
+    <span><strong>Expected</strong> ${esc(usefulConclusion(s.expected))}</span>
   </div>`;
 }
 
@@ -1578,7 +1985,6 @@ function renderResultPanel(result: RouteResult): string {
     ${renderResultContext(result)}
     ${renderProblems(result)}
     ${hasSimulation ? `<div class="result-columns">${renderBuffTable(result)}${renderFinalState(result)}</div>` : ''}
-    ${hasSimulation ? renderUsefulEvents(result) : ''}
     ${hasSimulation ? renderSteps(result) : ''}
     ${hasSimulation ? renderTrace(result) : ''}
     ${hasSimulation && result.pendingGfds.length > 0
@@ -1668,26 +2074,7 @@ function renderAssumptions(): string {
 // Full render
 // ---------------------------------------------------------------------------
 
-function exampleOptions(): string {
-  const groups = [
-    { label: 'Working examples', examples: EXAMPLES.filter((e) => e.name.startsWith('Working')) },
-    { label: 'Failing examples', examples: EXAMPLES.filter((e) => e.name.startsWith('Failing')) },
-  ];
-  return `<option value="">Load an example route…</option>${groups
-    .map(
-      (g) =>
-        `<optgroup label="${esc(g.label)}">${g.examples
-          .map((e) => optionHtml(e.id, e.name, e.id === state.selectedExample))
-          .join('')}</optgroup>`,
-    )
-    .join('')}`;
-}
 
-function selectedExampleDescription(): string {
-  if (!state.selectedExample) return '';
-  const example = getExample(state.selectedExample);
-  return example ? `<strong>${esc(example.name)}</strong> — ${esc(example.description)}` : '';
-}
 
 function renderApp(): string {
   const seedSpecified = state.start.seed.trim() !== '';
@@ -1697,34 +2084,19 @@ function renderApp(): string {
   return `<div class="app-shell${toolbarOpen ? ' has-route-toolbar' : ''}">
     <header class="app-header">
       <div class="app-title">
-        <h1>Grimoire Route Checker</h1>
-        <p class="subtitle">Validate a Cookie Clicker Grimoire route against a game seed and starting cast count — with the exact seeded outcomes, magic math and GFD timing.</p>
+        <h1 data-tooltip="${esc('Validate a Cookie Clicker Grimoire route against a game seed and starting cast count — with the exact seeded outcomes, magic math and GFD timing.')}">Grimoire Route Checker</h1>
       </div>
       <span class="version-pill">Cookie Clicker v2.058 model</span>
     </header>
-
-    <div class="toolbar panel">
-      <div class="toolbar-group">
-        <label for="example-select" class="toolbar-label">Examples</label>
-        <select id="example-select" data-role="example">${exampleOptions()}</select>
-      </div>
-      <div class="toolbar-actions">
-        <button type="button" class="btn btn-primary" data-click="check">Check route</button>
-        <button type="button" class="btn btn-ghost" data-click="clear-route">Clear route</button>
-      </div>
-      <p class="example-caption" id="example-caption">${selectedExampleDescription()}</p>
-    </div>
 
     <main class="main-stack">
       ${renderStartSection()}
       ${renderRouteSection(plan)}
       <section id="result-region" aria-live="polite">${state.result ? renderResultPanel(state.result) : renderResultPlaceholder()}</section>
-      ${renderAssumptions()}
     </main>
 
     <footer class="app-footer">
-      <p>Grimoire Route Checker · deterministic offline simulation of Cookie Clicker v2.058 · built with TypeScript and no UI framework.</p>
-      <p class="footer-small">Not affiliated with Orteil / Dashnet. Seed-based predictions are only as accurate as the model's documented assumptions.</p>
+      <p>Grimoire Route Checker · Not affiliated with Orteil / Dashnet</p>
     </footer>
     ${renderRouteToolbar(plan)}
   </div>`;
@@ -1749,7 +2121,7 @@ function render(opts: RenderOptions = {}): void {
       : null;
 
   // Restore focus by stable id / data attribute so re-rendering on a select,
-  // checkbox, action move or example load doesn't drop keyboard users to <body>.
+  // checkbox or action move doesn't drop keyboard users to <body>.
   let restoreSelector: string | null = opts.focusSelector ?? null;
   if (!restoreSelector && active) {
     if (active.id) {
@@ -1760,6 +2132,7 @@ function render(opts: RenderOptions = {}): void {
   }
 
   const scrollY = window.scrollY;
+  hideTooltip();
   root.innerHTML = renderApp();
   window.scrollTo(0, scrollY);
 
@@ -1782,13 +2155,6 @@ function render(opts: RenderOptions = {}): void {
 // State mutation helpers
 // ---------------------------------------------------------------------------
 
-function resetSelectedExample(): void {
-  state.selectedExample = '';
-  const select = document.getElementById('example-select') as HTMLSelectElement | null;
-  if (select) select.value = '';
-  const caption = document.getElementById('example-caption');
-  if (caption) caption.textContent = '';
-}
 
 function runCheck(): void {
   const plan = computeRoutePlan();
@@ -1800,23 +2166,6 @@ function runCheck(): void {
   render({ focusResult: true });
 }
 
-function loadExampleById(id: string): void {
-  const example = getExample(id);
-  if (!example) return;
-  state.start = configToStartForm(example.config);
-  state.nextRowId = 1;
-  state.nextActionId = 1;
-  state.rows = rowsFromFlatActions(example.route);
-  state.selectedExample = id;
-  state.selectedRowId = null;
-  state.modifyActionId = null;
-  state.toolbarPanel = null;
-  state.armedTool = null;
-  state.toolbarNotice = null;
-  state.result = withReachabilityProblems(computeRoutePlan());
-  state.scrollToResult = true;
-  render();
-}
 
 // ---------------------------------------------------------------------------
 // Persistence, export codes and import prompts
@@ -1831,7 +2180,6 @@ interface PersistedSnapshot {
   start: StartForm;
   /** One entry per route row, each containing that cell's actions in order. */
   rows: RouteAction[][];
-  selectedExample: string;
   /** Whether a Check route result was on screen when the snapshot was taken. */
   checked: boolean;
   assumptionsOpen: boolean;
@@ -1931,7 +2279,9 @@ function normalizeAction(raw: unknown): RouteAction | null {
       ) {
         return null;
       }
-      return { type: 'cast', spell: raw.spell as SpellId };
+      const zeroFrames = raw.zeroFrames;
+      if (zeroFrames !== undefined && typeof zeroFrames !== 'boolean') return null;
+      return { type: 'cast', spell: raw.spell as SpellId, zeroFrames: zeroFrames === true };
 
     case 'gfd-resolve':
       return { type: 'gfd-resolve' };
@@ -1944,12 +2294,27 @@ function normalizeAction(raw: unknown): RouteAction | null {
 
     case 'click-onscreen': {
       const cookieType = raw.cookieType;
-      if (cookieType !== 'any' && cookieType !== 'golden' && cookieType !== 'wrath') return null;
+      if (
+        cookieType !== undefined &&
+        cookieType !== 'any' &&
+        cookieType !== 'golden' &&
+        cookieType !== 'wrath'
+      ) {
+        return null;
+      }
       const outcomeFilter = raw.outcomeFilter;
       if (!isOutcomeFilter(outcomeFilter)) return null;
       const order = raw.order;
-      if (order !== 'oldest' && order !== 'newest') return null;
-      return { type: 'click-onscreen', cookieType, outcomeFilter, order };
+      if (order !== undefined && order !== 'oldest' && order !== 'newest') return null;
+      const spawnedOnly = raw.spawnedOnly;
+      if (spawnedOnly !== undefined && typeof spawnedOnly !== 'boolean') return null;
+      return {
+        type: 'click-onscreen',
+        outcomeFilter,
+        spawnedOnly: spawnedOnly === true,
+        ...(cookieType !== undefined ? { cookieType } : {}),
+        ...(order !== undefined ? { order } : {}),
+      };
     }
 
     case 'change-towers': {
@@ -1967,7 +2332,25 @@ function normalizeAction(raw: unknown): RouteAction | null {
       } else {
         return null;
       }
-      return { type: 'change-towers', amount };
+      const auto = raw.auto;
+      if (auto !== undefined && typeof auto !== 'boolean') return null;
+      return { type: 'change-towers', amount, auto: auto === true };
+    }
+
+    case 'wait': {
+      const value = raw.frames;
+      let frames: number;
+      if (value === null || value === undefined) {
+        frames = Number.NaN;
+      } else if (typeof value === 'number') {
+        frames = Number.isFinite(value) ? value : Number.NaN;
+      } else if (typeof value === 'string') {
+        const parsed = value.trim() === '' ? Number.NaN : Number(value);
+        frames = Number.isFinite(parsed) ? parsed : Number.NaN;
+      } else {
+        return null;
+      }
+      return { type: 'wait', frames };
     }
 
     case 'change-season': {
@@ -2010,7 +2393,6 @@ function normalizeSnapshot(raw: unknown): PersistedSnapshot | null {
   return {
     start,
     rows,
-    selectedExample: typeof raw.selectedExample === 'string' ? raw.selectedExample : '',
     checked: typeof raw.checked === 'boolean' ? raw.checked : false,
     assumptionsOpen: typeof raw.assumptionsOpen === 'boolean' ? raw.assumptionsOpen : false,
   };
@@ -2020,7 +2402,6 @@ function snapshotState(): PersistedSnapshot {
   return {
     start: cloneStartForm(state.start),
     rows: state.rows.map((row) => row.actions.map((entry) => cloneAction(entry.action))),
-    selectedExample: state.selectedExample,
     checked: state.result !== null,
     assumptionsOpen: state.assumptionsOpen,
   };
@@ -2037,11 +2418,9 @@ function applySnapshot(snapshot: PersistedSnapshot): void {
       action: cloneAction(action),
     })),
   }));
-  state.selectedExample =
-    snapshot.selectedExample && getExample(snapshot.selectedExample)
-      ? snapshot.selectedExample
-      : '';
   state.assumptionsOpen = snapshot.assumptionsOpen;
+  state.committedTowerLevel = snapshot.start.towerLevel;
+  state.modifyInfoOpen = false;
   state.scrollToResult = false;
   // Selection and the sticky toolbar are intentionally not restored on reload.
   state.selectedRowId = null;
@@ -2194,14 +2573,13 @@ function openImportDialog(): void {
   dialog.dataset.role = 'transfer-dialog';
   dialog.setAttribute('aria-labelledby', 'transfer-dialog-title');
   dialog.innerHTML = `<div class="code-dialog-body">
-      <h2 id="transfer-dialog-title">Import route code</h2>
-      <p class="hint">Paste an exported code to restore the start state, route and check result. This replaces the current route.</p>
+      <h2 id="transfer-dialog-title" data-tooltip="${esc('Paste an exported code to restore the start state, route and check result. This replaces the current route.')}">Import route code</h2>
       <label class="sr-only" for="import-code-input">Exported route code</label>
-      <textarea id="import-code-input" class="code-input" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="GRC2.…"></textarea>
+      <textarea id="import-code-input" class="code-input" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" data-tooltip="${esc('Paste an exported code to restore the start state, route and check result. This replaces the current route.')}" placeholder="GRC2.…"></textarea>
       <p class="code-dialog-error" id="import-code-error" role="alert" hidden></p>
       <div class="code-dialog-actions">
-        <button type="button" class="btn btn-ghost" data-dialog-action="cancel">Cancel</button>
-        <button type="button" class="btn btn-primary" data-dialog-action="import">Import route</button>
+        <button type="button" class="btn btn-ghost" data-dialog-action="cancel" data-tooltip="${esc('Close this dialog without importing.')}">Cancel</button>
+        <button type="button" class="btn btn-primary" data-dialog-action="import" data-tooltip="${esc('Import the pasted route code.')}">Import route</button>
       </div>
     </div>`;
   document.body.appendChild(dialog);
@@ -2276,12 +2654,11 @@ function openExportDialog(code: string): void {
   dialog.dataset.role = 'transfer-dialog';
   dialog.setAttribute('aria-labelledby', 'transfer-dialog-title');
   dialog.innerHTML = `<div class="code-dialog-body">
-      <h2 id="transfer-dialog-title">Export code</h2>
-      <p class="hint">Automatic copying was blocked. Select the code below and copy it manually.</p>
+      <h2 id="transfer-dialog-title" data-tooltip="${esc('Automatic copying was blocked. Select the code below and copy it manually.')}">Export code</h2>
       <label class="sr-only" for="export-code-output">Exported route code</label>
-      <textarea id="export-code-output" class="code-input" rows="4" readonly spellcheck="false">${esc(code)}</textarea>
+      <textarea id="export-code-output" class="code-input" rows="4" readonly spellcheck="false" data-tooltip="${esc('Automatic copying was blocked. Select the code below and copy it manually.')}">${esc(code)}</textarea>
       <div class="code-dialog-actions">
-        <button type="button" class="btn btn-ghost" data-dialog-action="close">Close</button>
+        <button type="button" class="btn btn-ghost" data-dialog-action="close" data-tooltip="${esc('Close this dialog.')}">Close</button>
       </div>
     </div>`;
   document.body.appendChild(dialog);
@@ -2337,6 +2714,7 @@ function clearToolbarState(): void {
   state.toolbarPanel = null;
   state.armedTool = null;
   state.toolbarNotice = null;
+  state.modifyInfoOpen = false;
 }
 
 /** Close only the nested Add/Modify tooltip, leaving the selected cell intact. */
@@ -2344,6 +2722,7 @@ function closeToolbarPanelDom(focusToggle = false): void {
   const panel = state.toolbarPanel;
   if (panel === null) return;
   state.toolbarPanel = null;
+  state.modifyInfoOpen = false;
   root.querySelector('.toolbar-popover')?.remove();
   document.getElementById('route-toolbar-add')?.setAttribute('aria-expanded', 'false');
   document
@@ -2374,7 +2753,6 @@ function applyArmedTool(row: RowForm, actionIndex: number): void {
     state.armedTool = null;
     state.toolbarNotice = null;
     state.result = null;
-    resetSelectedExample();
     render({ focusSelector: `#plan-cell-${row.id}` });
     return;
   }
@@ -2399,7 +2777,6 @@ function applyArmedTool(row: RowForm, actionIndex: number): void {
   state.armedTool = null;
   state.toolbarNotice = null;
   state.result = null;
-  resetSelectedExample();
   render({ focusSelector: `#plan-cell-${row.id}` });
 }
 
@@ -2410,11 +2787,10 @@ function clearRoute(): void {
     { id: state.nextRowId++, actions: [] },
     { id: state.nextRowId++, actions: [] },
   ];
-  state.selectedExample = '';
   state.result = null;
   state.scrollToResult = false;
   clearToolbarState();
-  render({ focusSelector: '#example-select' });
+  render({ focusSelector: '[data-click="clear-route"]' });
 }
 
 function handleClick(event: MouseEvent): void {
@@ -2437,12 +2813,12 @@ function handleClick(event: MouseEvent): void {
       if (rowIndex === -1) return;
       state.selectedRowId = rowId;
       state.modifyActionId = null;
+      state.modifyInfoOpen = false;
       state.toolbarPanel = null;
       state.armedTool = null;
       state.toolbarNotice = null;
       if (rowIndex === state.rows.length - 1) {
         state.rows.push(createRowForm());
-        resetSelectedExample();
         state.result = null;
       }
       render();
@@ -2463,6 +2839,7 @@ function handleClick(event: MouseEvent): void {
       state.toolbarNotice = null;
       state.toolbarPanel = 'modify';
       state.modifyActionId = actionId;
+      state.modifyInfoOpen = false;
       render();
       return;
     }
@@ -2507,6 +2884,13 @@ function handleClick(event: MouseEvent): void {
       if (!location || location.row.id !== state.selectedRowId) return;
       state.toolbarPanel = 'modify';
       state.modifyActionId = actionId;
+      state.modifyInfoOpen = false;
+      render();
+      return;
+    }
+
+    case 'toggle-modify-info': {
+      state.modifyInfoOpen = !state.modifyInfoOpen;
       render();
       return;
     }
@@ -2528,7 +2912,6 @@ function handleClick(event: MouseEvent): void {
       state.armedTool = null;
       state.toolbarNotice = null;
       state.result = null;
-      resetSelectedExample();
       render();
       return;
     }
@@ -2564,7 +2947,6 @@ function handleClick(event: MouseEvent): void {
       state.armedTool = null;
       state.toolbarNotice = null;
       state.result = null;
-      resetSelectedExample();
       const selectedRowId = state.selectedRowId;
       render({
         focusSelector:
@@ -2576,7 +2958,6 @@ function handleClick(event: MouseEvent): void {
     case 'add-start-cookie': {
       const type = target.dataset.cookieType === 'wrath' ? 'wrath' : 'golden';
       state.start.startingCookies.push({ type, outcome: 'other' });
-      resetSelectedExample();
       state.result = null;
       render({ focusSelector: `#cookie-${state.start.startingCookies.length - 1}-type` });
       return;
@@ -2588,7 +2969,6 @@ function handleClick(event: MouseEvent): void {
         return;
       }
       state.start.startingCookies.splice(index, 1);
-      resetSelectedExample();
       state.result = null;
       const nextIndex = Math.min(index, state.start.startingCookies.length - 1);
       const focusSelector =
@@ -2625,31 +3005,140 @@ function handleClick(event: MouseEvent): void {
   }
 }
 
+function findActionPlanById(actionId: number): ActionPlan | null {
+  const plan = computeRoutePlan();
+  for (const rowPlan of plan.rows) {
+    const found = rowPlan.actions.find((actionPlan) => actionPlan.entry.id === actionId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function applyMetamaxMagicInput(raw: string): void {
+  const target = Number(raw);
+  const level = startTowerLevel();
+  if (raw.trim() === '' || !Number.isFinite(target)) return;
+  if (!Number.isInteger(level) || level < 1) return;
+  const lookup = towerCountForMagicM(target, level);
+  state.start.metamax = String(lookup.towers);
+  const right = document.getElementById('start-metamax') as HTMLInputElement | null;
+  if (right) right.value = String(lookup.towers);
+}
+
+function applyInitialTowersMagicInput(raw: string): void {
+  const target = Number(raw);
+  const level = startTowerLevel();
+  if (raw.trim() === '' || !Number.isFinite(target)) return;
+  if (!Number.isInteger(level) || level < 1) return;
+  const metamax = startMetamax();
+  const cap = Number.isInteger(metamax) && metamax >= 1 ? metamax : undefined;
+  const lookup = towerCountForMagicM(target, level, { cap });
+  state.start.initialTowerCount = String(lookup.towers);
+  const right = document.getElementById('start-initial-towers') as HTMLInputElement | null;
+  if (right) right.value = String(lookup.towers);
+}
+
+function applyChangeTowersMagicInput(actionId: number, raw: string): boolean {
+  const location = findActionById(actionId);
+  if (!location || location.entry.action.type !== 'change-towers') return false;
+  const target = Number(raw);
+  const level = startTowerLevel();
+  if (raw.trim() === '' || !Number.isFinite(target)) return false;
+  if (!Number.isInteger(level) || level < 1) return false;
+  const metamax = startMetamax();
+  const cap = Number.isInteger(metamax) && metamax >= 1 ? metamax : undefined;
+  const lookup = towerCountForMagicM(target, level, { cap });
+  location.entry.action.amount = lookup.towers;
+  const right = document.getElementById('modify-action-towers') as HTMLInputElement | null;
+  if (right) right.value = String(lookup.towers);
+  return true;
+}
+
+/**
+ * Recompute the metamax, initial towers and every change-towers action when
+ * the tower level is committed. Max magic is preserved where possible; when a
+ * split lookup cannot hit it exactly, the lowest achievable max magic above
+ * the request is used, and the metamax caps the tower count.
+ */
+function commitTowerLevelChange(): void {
+  const oldLevel = numOrNaN(state.committedTowerLevel);
+  const newLevel = startTowerLevel();
+  state.committedTowerLevel = state.start.towerLevel;
+  if (
+    !Number.isInteger(oldLevel) ||
+    oldLevel < 1 ||
+    !Number.isInteger(newLevel) ||
+    newLevel < 1 ||
+    oldLevel === newLevel
+  ) {
+    return;
+  }
+
+  const oldMetamax = startMetamax();
+  let newMetamax = oldMetamax;
+  if (Number.isInteger(oldMetamax) && oldMetamax >= 1) {
+    const oldMetamaxMagic = computeMagicM(oldMetamax, oldLevel);
+    const lookup = towerCountForMagicM(oldMetamaxMagic, newLevel);
+    newMetamax = lookup.towers;
+    state.start.metamax = String(newMetamax);
+  }
+
+  const initRaw = state.start.initialTowerCount.trim();
+  if (initRaw !== '') {
+    const oldInitTowers = Number(initRaw);
+    if (Number.isInteger(oldInitTowers) && oldInitTowers >= 0) {
+      const oldInitMagic = computeMagicM(oldInitTowers, oldLevel);
+      const cap =
+        Number.isInteger(newMetamax) && newMetamax >= 1 ? newMetamax : undefined;
+      const lookup = towerCountForMagicM(oldInitMagic, newLevel, { cap });
+      state.start.initialTowerCount = String(lookup.towers);
+    }
+  }
+
+  for (const row of state.rows) {
+    for (const entry of row.actions) {
+      const action = entry.action;
+      if (action.type !== 'change-towers') continue;
+      if (!Number.isInteger(action.amount) || action.amount < 0) continue;
+      const oldMaxMagic = computeMagicM(action.amount, oldLevel);
+      const cap =
+        Number.isInteger(newMetamax) && newMetamax >= 1 ? newMetamax : undefined;
+      const lookup = towerCountForMagicM(oldMaxMagic, newLevel, { cap });
+      action.amount = lookup.towers;
+    }
+  }
+}
+
 function handleInput(event: Event): void {
   const target = event.target as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
   if (!(target instanceof HTMLElement)) return;
   if (!(target instanceof HTMLInputElement)) return;
   if (target.type === 'checkbox') return; // handled on change
 
-  const startField = target.dataset.startField as keyof StartForm | undefined;
+  const startField = target.dataset.startField;
   if (startField) {
     const value = target.value;
-    switch (startField) {
-      case 'seed':
-      case 'startingCastCount':
-      case 'towerLevel':
-      case 'metamax':
-      case 'initialTowerCount':
-      case 'initialMagic':
-      case 'expectedCf':
-      case 'expectedBs':
-      case 'expectedEf':
-        (state.start as unknown as Record<string, string>)[startField] = value;
-        break;
-      default:
-        return;
+    if (startField === 'metamaxMagic') {
+      applyMetamaxMagicInput(value);
+    } else if (startField === 'initialTowersMagic') {
+      applyInitialTowersMagicInput(value);
+    } else {
+      switch (startField) {
+        case 'seed':
+        case 'startingCastCount':
+        case 'towerLevel':
+        case 'metamax':
+        case 'initialTowerCount':
+        case 'initialMagic':
+        case 'expectedCf':
+        case 'expectedBs':
+        case 'expectedEf':
+          (state.start as unknown as Record<string, string>)[startField] = value;
+          break;
+        default:
+          return;
+      }
     }
-    resetSelectedExample();
     state.result = null;
     if (state.start.seed.trim() === '') clearToolbarState();
     // Target only the derived DOM so this start-state input keeps focus and
@@ -2661,18 +3150,38 @@ function handleInput(event: Event): void {
 
   const actionIdRaw = target.dataset.actionId;
   const actionField = target.dataset.actionField;
-  if (actionIdRaw !== undefined && actionField === 'amount') {
-    const location = findActionById(Number(actionIdRaw));
-    if (!location || location.entry.action.type !== 'change-towers') return;
-    const raw = target.value.trim();
-    location.entry.action.amount = raw === '' ? Number.NaN : Number(raw);
-    resetSelectedExample();
-    state.result = null;
-    // Leave the toolbar (and its focused number input) in place; only the
-    // table chip, result placeholder and picker label need refreshing.
-    refreshRouteDom({ toolbar: false });
-    updateModifyPickerLabel(location.entry);
-    return;
+  if (actionIdRaw !== undefined) {
+    const actionId = Number(actionIdRaw);
+    const location = findActionById(actionId);
+    if (!location) return;
+    if (actionField === 'amount' && location.entry.action.type === 'change-towers') {
+      const raw = target.value.trim();
+      location.entry.action.amount = raw === '' ? Number.NaN : Number(raw);
+      const left = document.getElementById('modify-action-towers-magic') as HTMLInputElement | null;
+      if (left) left.value = magicMText(location.entry.action.amount, startTowerLevel());
+      state.result = null;
+      // Leave the toolbar (and its focused number input) in place; only the
+      // table chip, result placeholder and picker label need refreshing.
+      refreshRouteDom({ toolbar: false });
+      updateModifyPickerLabel(location.entry);
+      return;
+    }
+    if (actionField === 'amountMagic' && location.entry.action.type === 'change-towers') {
+      const applied = applyChangeTowersMagicInput(actionId, target.value);
+      if (!applied) return;
+      state.result = null;
+      refreshRouteDom({ toolbar: false });
+      updateModifyPickerLabel(location.entry);
+      return;
+    }
+    if (actionField === 'frames' && location.entry.action.type === 'wait') {
+      const raw = target.value.trim();
+      location.entry.action.frames = raw === '' ? Number.NaN : Number(raw);
+      state.result = null;
+      refreshRouteDom({ toolbar: false });
+      updateModifyPickerLabel(location.entry);
+      return;
+    }
   }
 }
 
@@ -2680,29 +3189,33 @@ function handleChange(event: Event): void {
   const target = event.target as HTMLElement;
   if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
 
-  // Examples
-  if (target instanceof HTMLSelectElement && target.dataset.role === 'example') {
-    const id = target.value;
-    if (id) loadExampleById(id);
-    else {
-      state.selectedExample = '';
-      state.result = null;
-      render();
-    }
-    return;
-  }
-
   // Start fields
-  const startField = target.dataset.startField as keyof StartForm | undefined;
+  const startField = target.dataset.startField;
   if (startField) {
     if (target instanceof HTMLInputElement && target.type === 'checkbox') {
-      (state.start as unknown as Record<string, boolean>)[startField] = target.checked;
+      if (startField === 'expectedCf' || startField === 'expectedEf') {
+        state.start[startField] = target.checked ? '1' : '0';
+      } else {
+        (state.start as unknown as Record<string, boolean>)[startField] = target.checked;
+      }
     } else if (target instanceof HTMLSelectElement && startField === 'diBuff') {
       state.start.diBuff = target.value as DiBuff;
+    } else if (target instanceof HTMLInputElement) {
+      if (startField === 'towerLevel') {
+        state.start.towerLevel = target.value;
+        commitTowerLevelChange();
+      } else if (startField === 'metamaxMagic') {
+        applyMetamaxMagicInput(target.value);
+      } else if (startField === 'initialTowersMagic') {
+        applyInitialTowersMagicInput(target.value);
+      } else if (startField === 'metamax' || startField === 'initialTowerCount') {
+        (state.start as unknown as Record<string, string>)[startField] = target.value;
+      } else {
+        return;
+      }
     } else {
       return;
     }
-    resetSelectedExample();
     state.result = null;
     if (state.start.seed.trim() === '') clearToolbarState();
     render();
@@ -2725,7 +3238,6 @@ function handleChange(event: Event): void {
     } else {
       return;
     }
-    resetSelectedExample();
     state.result = null;
     render();
     return;
@@ -2740,11 +3252,43 @@ function handleChange(event: Event): void {
     const action = location.entry.action;
     if (action.type === 'cast' && field === 'spell') {
       action.spell = target.value as SpellId;
+    } else if (action.type === 'cast' && field === 'zeroFrames' && target instanceof HTMLInputElement) {
+      action.zeroFrames = target.checked;
     } else if (action.type === 'click-onscreen') {
-      if (field === 'cookieType') action.cookieType = target.value as 'any' | CookieType;
-      else if (field === 'outcomeFilter') action.outcomeFilter = target.value as ClickOutcomeFilter;
-      else if (field === 'order') action.order = target.value as ClickOrder;
-      else return;
+      if (field === 'cookieType' && target instanceof HTMLSelectElement) {
+        action.cookieType = target.value as 'any' | CookieType;
+      } else if (field === 'outcomeFilter' && target instanceof HTMLSelectElement) {
+        action.outcomeFilter = target.value as ClickOutcomeFilter;
+      } else if (field === 'order' && target instanceof HTMLSelectElement) {
+        action.order = target.value as ClickOrder;
+      } else if (field === 'spawnedOnly' && target instanceof HTMLInputElement) {
+        action.spawnedOnly = target.checked;
+      } else {
+        return;
+      }
+    } else if (action.type === 'change-towers' && field === 'auto' && target instanceof HTMLInputElement) {
+      if (target.checked) {
+        action.auto = true;
+      } else {
+        const plan = findActionPlanById(location.entry.id);
+        const magicAtPoint = plan?.step?.magicBefore;
+        if (magicAtPoint !== undefined && Number.isFinite(magicAtPoint)) {
+          action.amount = autoTowerCountForMagic(
+            magicAtPoint,
+            startTowerLevel(),
+            startMetamax(),
+          );
+        }
+        action.auto = false;
+      }
+    } else if (action.type === 'change-towers' && field === 'amountMagic') {
+      applyChangeTowersMagicInput(location.entry.id, target.value);
+    } else if (action.type === 'change-towers' && field === 'amount') {
+      const raw = target.value.trim();
+      action.amount = raw === '' ? Number.NaN : Number(raw);
+    } else if (action.type === 'wait' && field === 'frames') {
+      const raw = target.value.trim();
+      action.frames = raw === '' ? Number.NaN : Number(raw);
     } else if (action.type === 'change-season' && field === 'season') {
       action.season = target.value as Season;
     } else if (action.type === 'change-auras' && field === 'auras') {
@@ -2752,7 +3296,6 @@ function handleChange(event: Event): void {
     } else {
       return;
     }
-    resetSelectedExample();
     state.result = null;
     render();
     return;
@@ -2835,6 +3378,7 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+initTooltips();
 render();
 // Keep localStorage populated from the very first load (including defaults),
 // so a refresh always restores exactly what is on screen.

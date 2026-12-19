@@ -18,8 +18,9 @@ const noBuffStart = {
 };
 
 /**
- * Example routes. Each one is verified by tests/core.test.mjs so the example
- * picker never ships a broken demo.
+ * Example routes. Each one is verified by tests/core.test.mjs so the shipped
+ * example definitions never go stale (the UI no longer exposes an example
+ * picker).
  */
 export const EXAMPLES: readonly ExampleRoute[] = [
   {
@@ -122,7 +123,7 @@ export const EXAMPLES: readonly ExampleRoute[] = [
     id: 'gfd-offset',
     name: 'Working — GFD offset → 2× Building Special',
     description:
-      'Seed apkqs, cast count 23, 212 towers at level 1 with SI+RB (69 max magic). Cast GFD twice in the same frame so both pick FtHoF; both resolve at frame 30 using the same next row (cast count 25) and both land on Building Special. Click both. Expected: 2 BS.',
+      "Seed apkqs, cast count 23, 212 towers at level 1 with SI+RB (69 max magic). Cast GFD twice in the same frame (0-frames) so both pick FtHoF and come due at frame 30. Resolve each with its own GFD resolve action: both inner casts use the same next row (cast count 25) and land on Building Special. Click both. Expected: 2 BS.",
     config: {
       ...noBuffStart,
       seed: 'apkqs',
@@ -133,8 +134,9 @@ export const EXAMPLES: readonly ExampleRoute[] = [
     },
     route: [
       { type: 'change-auras', auras: 'si_rb' },
-      { type: 'cast', spell: 'gfd' },
-      { type: 'cast', spell: 'gfd' },
+      { type: 'cast', spell: 'gfd', zeroFrames: true },
+      { type: 'cast', spell: 'gfd', zeroFrames: true },
+      { type: 'gfd-resolve' },
       { type: 'gfd-resolve' },
       { type: 'click-onscreen', cookieType: 'golden', outcomeFilter: 'building special', order: 'oldest' },
       { type: 'click-onscreen', cookieType: 'golden', outcomeFilter: 'building special', order: 'oldest' },
@@ -142,16 +144,16 @@ export const EXAMPLES: readonly ExampleRoute[] = [
   },
   {
     id: 'refill-magic',
-    name: 'Working — two sugar-lump refills → 3 useful buffs',
+    name: 'Working — two sugar-lump refills → CF + BS',
     description:
-      'Seed qyoew, cast count 13, 530 towers at level 1 with SI+RB (100 max magic; FtHoF costs 62). Cast FtHoF → Building Special, click it, refill +100 with a sugar lump, cast → Click Frenzy, click, refill again, cast → Click Frenzy, click. Expected: 2 CF + 1 BS. Uses both allowed refills; no frames pass on refill.',
+      'Seed qyoew, cast count 13, 530 towers at level 1 with SI+RB (100 max magic; FtHoF costs 62). Cast FtHoF → Building Special, click it, refill +100 with a sugar lump, cast → Click Frenzy, click, refill again, cast → Click Frenzy, click. Expected: CF (YES) + 1 BS; a second CF does not add to the non-stacking CF expectation. Uses both allowed refills; no frames pass on refill.',
     config: {
       ...noBuffStart,
       seed: 'qyoew',
       startingCastCount: 13,
       towerLevel: 1,
       metamax: 530,
-      expected: { cf: 2, bs: 1, ef: 0 },
+      expected: { cf: 1, bs: 1, ef: 0 },
     },
     route: [
       { type: 'change-auras', auras: 'si_rb' },
@@ -212,7 +214,7 @@ export const EXAMPLES: readonly ExampleRoute[] = [
       startingCastCount: 13,
       towerLevel: 1,
       metamax: 530,
-      expected: { cf: 2, bs: 1, ef: 0 },
+      expected: { cf: 1, bs: 1, ef: 0 },
     },
     route: [
       { type: 'change-auras', auras: 'si_rb' },

@@ -40,6 +40,100 @@ export function computeMagicM(towers: number, towerLevel: number): number {
   );
 }
 
+export interface TowerLookupOptions {
+  /**
+   * Inclusive upper bound for the tower count. When the request needs more
+   * towers than this, the cap is returned instead (the "metamax" impossible
+   * case for max-magic inputs).
+   */
+  cap?: number;
+  /** Lowest tower count considered (defaults to 1). */
+  min?: number;
+}
+
+export interface TowerLookupResult {
+  towers: number;
+  magicM: number;
+  /** True when the exact requested max magic was achieved. */
+  exact: boolean;
+}
+
+/**
+ * Inverse of {@link computeMagicM}: the lowest whole tower count whose max
+ * magic is at least `targetMagicM`.
+ *
+ * Max magic is a step function of the tower count, so a request can fall
+ * between two achievable values or below the value for one tower. In those
+ * cases this picks the lowest achievable max magic above the request (the
+ * requirement's "fractional towers / towers < 1" impossible case). If the
+ * tower count would exceed `cap`, `cap` is returned instead (the "metamax"
+ * impossible case). `min` and `cap` are clamped to at least 1.
+ */
+export function towerCountForMagicM(
+  targetMagicM: number,
+  towerLevel: number,
+  opts: TowerLookupOptions = {},
+): TowerLookupResult {
+  const min = Math.max(1, Math.floor(opts.min ?? 1));
+  const cap =
+    opts.cap !== undefined && Number.isFinite(opts.cap)
+      ? Math.max(min, Math.floor(opts.cap))
+      : undefined;
+
+  if (!Number.isFinite(targetMagicM)) {
+    return { towers: min, magicM: computeMagicM(min, towerLevel), exact: false };
+  }
+
+  // Below the smallest representable max magic: use the minimum tower count,
+  // whose max magic is the lowest value above the request.
+  if (targetMagicM <= computeMagicM(min, towerLevel)) {
+    const magicM = computeMagicM(min, towerLevel);
+    return { towers: min, magicM, exact: Math.abs(magicM - targetMagicM) < 1e-9 };
+  }
+
+  let low = min;
+  let high = cap;
+  if (high === undefined) {
+    // Grow the upper bound until it covers the request.
+    high = min;
+    let guard = 0;
+    while (computeMagicM(high, towerLevel) < targetMagicM && guard < 100000) {
+      high = high === 1 ? 2 : Math.ceil(high * 1.5);
+      guard += 1;
+    }
+  }
+
+  if (computeMagicM(high, towerLevel) < targetMagicM) {
+    // Requested max magic is above what the cap can reach.
+    return { towers: high, magicM: computeMagicM(high, towerLevel), exact: false };
+  }
+
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (computeMagicM(mid, towerLevel) >= targetMagicM) high = mid;
+    else low = mid + 1;
+  }
+  const magicM = computeMagicM(low, towerLevel);
+  return {
+    towers: low,
+    magicM,
+    exact: Math.abs(magicM - targetMagicM) < 1e-9,
+  };
+}
+
+/**
+ * Lowest tower count whose max magic is at least `currentMagic`. Used by the
+ * change-towers action's "auto" mode, capped at the metamax.
+ */
+export function autoTowerCountForMagic(
+  currentMagic: number,
+  towerLevel: number,
+  metamax: number,
+): number {
+  const cap = Number.isFinite(metamax) && metamax >= 1 ? Math.floor(metamax) : undefined;
+  return towerCountForMagicM(currentMagic, towerLevel, { cap }).towers;
+}
+
 /**
  * Spell cost:
  *

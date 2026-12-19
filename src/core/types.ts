@@ -48,17 +48,26 @@ export type ClickOutcomeFilter = 'any' | CookieOutcome;
 export type ClickOrder = 'oldest' | 'newest';
 
 export type RouteAction =
-  | { type: 'cast'; spell: SpellId }
+  | { type: 'cast'; spell: SpellId; /** Checked = cast instantaneously (0 frames). */ zeroFrames?: boolean }
   | { type: 'gfd-resolve' }
   | { type: 'gfd-skip' }
   | { type: 'refill-magic' }
   | {
       type: 'click-onscreen';
-      cookieType: ClickCookieType;
+      /** Legacy/advanced filters; the current UI defaults these to any/oldest. */
+      cookieType?: ClickCookieType;
       outcomeFilter: ClickOutcomeFilter;
-      order: ClickOrder;
+      order?: ClickOrder;
+      /** Only consider cookies spawned by FtHoF/GFD during this route. */
+      spawnedOnly?: boolean;
     }
-  | { type: 'change-towers'; amount: number }
+  | {
+      type: 'change-towers';
+      amount: number;
+      /** Auto-pick the lowest tower count whose max magic holds current magic. */
+      auto?: boolean;
+    }
+  | { type: 'wait'; frames: number }
   | { type: 'change-season'; season: Season }
   | { type: 'change-auras'; auras: AuraConfig };
 
@@ -115,6 +124,7 @@ export type TraceKind =
   | 'aura'
   | 'skip'
   | 'refill'
+  | 'wait'
   | 'problem'
   | 'result'
   | 'info';
@@ -129,6 +139,11 @@ export interface TraceEvent {
   title: string;
   detail?: string;
   tone?: TraceTone;
+  /** State snapshot at the moment the event was recorded. */
+  magic?: number;
+  magicM?: number;
+  onscreenCount?: number;
+  pendingCount?: number;
 }
 
 export interface StepSummary {
@@ -143,6 +158,12 @@ export interface StepSummary {
   magicMAfter: number;
   towersBefore: number;
   towersAfter: number;
+  aurasBefore: AuraConfig;
+  aurasAfter: AuraConfig;
+  seasonBefore: Season;
+  seasonAfter: Season;
+  activeBuffsBefore: string[];
+  activeBuffsAfter: string[];
   castCountBefore: number;
   castCountAfter: number;
   onscreenBefore: number;
